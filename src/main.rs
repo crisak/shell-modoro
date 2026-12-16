@@ -40,6 +40,12 @@ enum Command {
     Stats(cli::timer::StatsArgs),
     /// Inspect past intervals.
     History(cli::timer::HistoryArgs),
+    /// Export or restore the profile.
+    Data(cli::data::DataArgs),
+    /// Manage the background timer worker.
+    Daemon(cli::daemon::DaemonArgs),
+    /// Inspect, install or remove a desktop integration.
+    Integration(cli::integration::IntegrationArgs),
 }
 
 fn main() -> ExitCode {
@@ -78,10 +84,29 @@ fn main() -> ExitCode {
         Command::Task(args) => cli::catalog::task(&path, args),
         Command::Project(args) => cli::catalog::project(&path, args),
         Command::Tag(args) => cli::catalog::tag(&path, args),
-        Command::Timer(args) => cli::timer::timer(&path, args),
+        Command::Timer(args) => {
+            let start_worker = matches!(
+                args.command,
+                cli::timer::TimerCommand::Start { .. } | cli::timer::TimerCommand::Resume
+            );
+            cli::timer::timer(&path, args).and_then(|output| {
+                if start_worker {
+                    cli::daemon::start(&path, cli.data_dir.is_none()).map_err(|error| {
+                        cli::CliError::new(
+                            error.code,
+                            format!("Timer state was saved. {}", error.message),
+                        )
+                    })?;
+                }
+                Ok(output)
+            })
+        }
         Command::Config(args) => cli::timer::config(&path, args),
         Command::Stats(args) => cli::timer::stats(&path, args),
         Command::History(args) => cli::timer::history(&path, args),
+        Command::Data(args) => cli::data::data(&path, args),
+        Command::Daemon(args) => cli::daemon::daemon(&path, cli.data_dir.is_none(), args),
+        Command::Integration(args) => cli::integration::integration(&path, args),
     };
     cli::print(cli.json, result)
 }

@@ -1,7 +1,10 @@
 use super::{CliError, CliResult, Output};
 use clap::{Args, Subcommand};
 use serde_json::json;
-use shell_modoro::session::{self, Clock, HistoryFilter};
+use shell_modoro::{
+    service,
+    session::{self, Clock, HistoryFilter},
+};
 use std::path::Path;
 #[derive(Debug, Args)]
 pub struct TimerArgs {
@@ -134,10 +137,22 @@ pub fn config(path: &Path, args: ConfigArgs) -> CliResult {
             Ok(output(json!({"key":key,"value":value})))
         }
         ConfigCommand::Set { key, value } => {
-            session::set_preference(path, &key, Some(&value)).map_err(err)?;
+            if key == "autostart" {
+                session::validate_preference(&key, &value).map_err(err)?;
+                service::configure_autostart(path, value == "true")
+                    .map_err(|error| CliError::new("integration_error", error.to_string()))?;
+            } else {
+                session::set_preference(path, &key, Some(&value)).map_err(err)?;
+            }
             Ok(output(json!({"key":key,"value":value})))
         }
         ConfigCommand::Reset { key } => {
+            if key.as_deref().is_none_or(|key| key == "autostart")
+                && session::preferences(path).map_err(err)?["autostart"] == "true"
+            {
+                service::configure_autostart(path, false)
+                    .map_err(|error| CliError::new("integration_error", error.to_string()))?;
+            }
             if let Some(k) = key {
                 session::set_preference(path, &k, None).map_err(err)?;
             } else {

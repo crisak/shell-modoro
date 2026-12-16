@@ -500,6 +500,21 @@ pub fn status(path: &Path, now: &Clock) -> Result<Value, Error> {
         json!({"status":projected_status,"phase":r.phase,"remaining_seconds":(left+999)/1000,"task_id":r.task}),
     )
 }
+
+pub(crate) fn export_progress(
+    db: &Connection,
+    now: &Clock,
+) -> Result<(i64, Option<(i64, i64)>), Error> {
+    let timer = load(db)?;
+    let progress = elapsed(&timer, now)
+        .min(timer.remaining.saturating_sub(1))
+        .max(0);
+    let end = now.wall_ms.max(timer.started);
+    Ok((
+        progress,
+        (progress > 0).then_some((end.saturating_sub(progress), end)),
+    ))
+}
 pub fn command(path: &Path, cmd: &str, task: Option<i64>, now: &Clock) -> Result<Value, Error> {
     let mut db = storage::open_writable(path)?;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;

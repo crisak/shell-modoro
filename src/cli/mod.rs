@@ -5,6 +5,9 @@ use serde_json::{Value, json};
 use shell_modoro::storage;
 
 pub mod catalog;
+pub mod daemon;
+pub mod data;
+pub mod integration;
 pub mod timer;
 
 pub type CliResult = Result<Output, CliError>;
