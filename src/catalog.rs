@@ -1,4 +1,5 @@
 //! Shared catalog use cases. All mutations commit atomically.
+use crate::session::{self, Clock};
 use crate::storage::{self, StorageError};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
@@ -8,6 +9,7 @@ use std::{collections::HashMap, fmt, path::Path};
 pub enum Error {
     Storage(StorageError),
     Sql(rusqlite::Error),
+    Timer(session::Error),
     Invalid(String),
     NotFound(&'static str),
     ActiveFocus,
@@ -19,6 +21,7 @@ impl fmt::Display for Error {
         match self {
             Self::Storage(e) => e.fmt(f),
             Self::Sql(e) => e.fmt(f),
+            Self::Timer(e) => e.fmt(f),
             Self::Invalid(s) => write!(f, "{s}"),
             Self::NotFound(s) => write!(f, "{s} not found"),
             Self::ActiveFocus => write!(f, "task has an active focus interval"),
@@ -34,6 +37,11 @@ impl std::error::Error for Error {}
 impl From<StorageError> for Error {
     fn from(e: StorageError) -> Self {
         Self::Storage(e)
+    }
+}
+impl From<session::Error> for Error {
+    fn from(e: session::Error) -> Self {
+        Self::Timer(e)
     }
 }
 impl From<rusqlite::Error> for Error {
@@ -280,16 +288,20 @@ pub fn delete_named(path: &Path, kind: Kind, id: i64, yes: bool) -> Result<()> {
     tx.commit()?;
     Ok(())
 }
-/// Compact duration used in text output: `1h 05m`, or `12m` below an hour.
+/// Compact duration used in text output: `45s` below a minute, `12m` below an
+/// hour, then `1h 05m`. Zero stays `0m`.
 pub fn compact_duration(seconds: i64) -> String {
-    let minutes = seconds.max(0) / 60;
+    let seconds = seconds.max(0);
+    let minutes = seconds / 60;
     if minutes >= 60 {
         format!("{}h {:02}m", minutes / 60, minutes % 60)
+    } else if minutes == 0 && seconds > 0 {
+        format!("{seconds}s")
     } else {
         format!("{minutes}m")
     }
 }
-/// Per task `(completed focus count, logged focus seconds)` from one grouped query.
+/// Per task `(completed focus count, logged focus milliseconds)` from one grouped query.
 /// Attribution uses the history snapshot, or the live task id before schema 4.
 fn focus_totals(db: &Connection, only: Option<i64>) -> Result<HashMap<i64, (i64, i64)>> {
     let has_sessions: bool = db.query_row(
@@ -312,12 +324,31 @@ fn focus_totals(db: &Connection, only: Option<i64>) -> Result<HashMap<i64, (i64,
          AND {column} IS NOT NULL AND (?1 IS NULL OR {column}=?1) GROUP BY {column}"
     ))?;
     let rows = q.query_map([only], |r| {
-        Ok((r.get(0)?, (r.get(1)?, r.get::<_, i64>(2)? / 1000)))
+        Ok((r.get(0)?, (r.get(1)?, r.get::<_, i64>(2)?)))
     })?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
+/// The task with its closed focus history only.
 fn get_task(db: &Connection, id: i64) -> Result<Task> {
     load_task(db, id, &focus_totals(db, Some(id))?)
+}
+/// Adds the focus running or paused now to its task. Only worked time grows: the
+/// interval is not a completed pomodoro until it closes.
+fn add_live_focus(
+    db: &Connection,
+    totals: &mut HashMap<i64, (i64, i64)>,
+    now: &Clock,
+) -> Result<()> {
+    if let Some((task, ms)) = session::live_focus(db, now)? {
+        totals.entry(task).or_default().1 += ms;
+    }
+    Ok(())
+}
+/// The task with its closed history plus the focus that is running now.
+fn get_task_live(db: &Connection, id: i64, now: &Clock) -> Result<Task> {
+    let mut totals = focus_totals(db, Some(id))?;
+    add_live_focus(db, &mut totals, now)?;
+    load_task(db, id, &totals)
 }
 fn load_task(db: &Connection, id: i64, totals: &HashMap<i64, (i64, i64)>) -> Result<Task> {
     let version: i64 = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
@@ -326,7 +357,8 @@ fn load_task(db: &Connection, id: i64, totals: &HashMap<i64, (i64, i64)>) -> Res
     } else {
         "NULL,NULL"
     };
-    let (completed_focus_count, focus_seconds) = totals.get(&id).copied().unwrap_or((0, 0));
+    let (completed_focus_count, focus_ms) = totals.get(&id).copied().unwrap_or((0, 0));
+    let focus_seconds = focus_ms / 1000;
     let mut t=db.query_row(&format!("SELECT id,title,description,project_id,due_date,status,priority,{columns} FROM tasks WHERE id=?1"),[id],|r|Ok(Task{id:r.get(0)?,title:r.get(1)?,description:r.get(2)?,project_id:r.get(3)?,due_date:r.get(4)?,status:r.get(5)?,priority:r.get(6)?,estimate:r.get(7)?,completed_at_ms:r.get(8)?,tags:vec![],completed_focus_count,focus_seconds})).optional()?.ok_or(Error::NotFound("task"))?;
     let mut q=db.prepare("SELECT tags.id,tags.name FROM tags JOIN task_tags ON tags.id=task_tags.tag_id WHERE task_tags.task_id=?1 ORDER BY tags.name COLLATE BINARY,tags.id")?;
     t.tags = q
@@ -339,11 +371,23 @@ fn load_task(db: &Connection, id: i64, totals: &HashMap<i64, (i64, i64)>) -> Res
         .collect::<rusqlite::Result<_>>()?;
     Ok(t)
 }
+/// Shows a task; `focus_seconds` includes the focus running now.
 pub fn show_task(path: &Path, id: i64) -> Result<Task> {
-    let db = read(path)?.ok_or(Error::NotFound("task"))?;
-    get_task(&db, id)
+    show_task_at(path, id, &Clock::system()?)
 }
+/// [`show_task`] against an explicit clock. A pure read: it never advances the timer.
+pub fn show_task_at(path: &Path, id: i64, now: &Clock) -> Result<Task> {
+    let db = read(path)?.ok_or(Error::NotFound("task"))?;
+    // One snapshot, so a focus closing meanwhile is counted once.
+    let tx = db.unchecked_transaction()?;
+    get_task_live(&tx, id, now)
+}
+/// Lists tasks; `focus_seconds` includes the focus running now.
 pub fn list_tasks(path: &Path, filter: &TaskFilter) -> Result<Vec<Task>> {
+    list_tasks_at(path, filter, &Clock::system()?)
+}
+/// [`list_tasks`] against an explicit clock. A pure read: it never advances the timer.
+pub fn list_tasks_at(path: &Path, filter: &TaskFilter, now: &Clock) -> Result<Vec<Task>> {
     if let Some(s) = &filter.status {
         status(s)?
     }
@@ -356,6 +400,7 @@ pub fn list_tasks(path: &Path, filter: &TaskFilter) -> Result<Vec<Task>> {
     let Some(db) = read(path)? else {
         return Ok(vec![]);
     };
+    let db = db.unchecked_transaction()?;
     let mut q=db.prepare("SELECT id FROM tasks WHERE (?1 IS NULL OR instr(lower(title),lower(?1))>0 OR instr(lower(description),lower(?1))>0) AND (?2 IS NULL OR status=?2) AND (?3 IS NULL OR project_id=?3) AND (?4 IS NULL OR EXISTS (SELECT 1 FROM task_tags WHERE task_id=tasks.id AND tag_id=?4)) AND (?5 IS NULL OR priority=?5) AND (?6 IS NULL OR due_date=?6) ORDER BY id")?;
     let ids = q
         .query_map(
@@ -370,7 +415,8 @@ pub fn list_tasks(path: &Path, filter: &TaskFilter) -> Result<Vec<Task>> {
             |r| r.get(0),
         )?
         .collect::<rusqlite::Result<Vec<i64>>>()?;
-    let totals = focus_totals(&db, None)?;
+    let mut totals = focus_totals(&db, None)?;
+    add_live_focus(&db, &mut totals, now)?;
     ids.into_iter()
         .map(|id| load_task(&db, id, &totals))
         .collect()
@@ -503,7 +549,7 @@ fn update_task_inner(
     validate_refs(&tx, project, &tags)?;
     tx.execute("UPDATE tasks SET title=?1,description=?2,project_id=?3,due_date=?4,priority=?5,status=?6,estimate=?7,completed_at_ms=?8 WHERE id=?9",params![title,description,project,due,p,task_status,estimate,completed_at,id])?;
     set_tags(&tx, id, &tags)?;
-    let task = get_task(&tx, id)?;
+    let task = get_task_live(&tx, id, &Clock::system()?)?;
     tx.commit()?;
     Ok(task)
 }
@@ -561,14 +607,16 @@ mod tests {
         }
         let totals = focus_totals(&db, None).unwrap();
         assert_eq!(totals.len(), 50);
-        assert!(totals.values().all(|&t| t == (1, 90)));
+        assert!(totals.values().all(|&t| t == (1, 90_000)));
         assert_eq!(focus_totals(&db, Some(7)).unwrap().len(), 1);
     }
 
     #[test]
     fn compact_duration_matches_app_style() {
         assert_eq!(compact_duration(0), "0m");
-        assert_eq!(compact_duration(59), "0m");
+        assert_eq!(compact_duration(1), "1s");
+        assert_eq!(compact_duration(59), "59s");
+        assert_eq!(compact_duration(60), "1m");
         assert_eq!(compact_duration(3480), "58m");
         assert_eq!(compact_duration(5100), "1h 25m");
         assert_eq!(compact_duration(3900), "1h 05m");
