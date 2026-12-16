@@ -9,14 +9,41 @@ profile is stored locally in SQLite.
 
 ## Install or upgrade
 
-Download the latest release for **x86-64 Linux** from the
-[releases page](https://github.com/crisak/shell-modoro/releases). The binary is
-statically linked with musl and needs no Rust or Git installation. The commands
+Install the latest release for **x86-64 Linux** with one command:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/crisak/shell-modoro/main/install.sh | sh
+```
+
+The script downloads the release, verifies its SHA-256 checksum, and installs
+`shell-modoro` into `~/.local/bin`. The binary is statically linked with musl
+and needs no Rust or Git installation. Run the same command again to upgrade.
+If your background worker is running, restart it after upgrading and before
+making changes to the profile:
+
+```sh
+shell-modoro daemon stop && shell-modoro daemon start
+```
+To choose a version or directory, set the variables before `sh`:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/crisak/shell-modoro/main/install.sh |
+  SHELL_MODORO_VERSION=v0.2.0 SHELL_MODORO_INSTALL_DIR="$HOME/bin" sh
+```
+
+To read the script before running it, download it first with
+`curl -fsSLO https://raw.githubusercontent.com/crisak/shell-modoro/main/install.sh`,
+then run `sh install.sh`.
+
+### Install manually
+
+If you prefer not to run the script, download a release from the
+[releases page](https://github.com/crisak/shell-modoro/releases). The commands
 below use `curl`, `sha256sum`, and `tar`. Set the version to the release you
 want to install.
 
 ```sh
-version=v0.1.0
+version=v0.2.0
 archive="shell-modoro-$version-x86_64-unknown-linux-musl"
 base="https://github.com/crisak/shell-modoro/releases/download/$version"
 work=$(mktemp -d) &&
@@ -31,9 +58,10 @@ work=$(mktemp -d) &&
 ```
 
 Add `~/.local/bin` to `PATH` if needed. To upgrade, repeat these steps with the
-new release version; the install command replaces the executable. Keep the
-extracted directory until you have installed the optional skill below. Then
-return to your home directory with `cd` and remove the temporary directory.
+new release version; the install command replaces the executable. Then return to
+your home directory with `cd` and remove the temporary directory.
+
+### Remove
 
 To remove Shell Modoro, stop the worker and remove any integrations you
 installed before deleting the executable:
@@ -62,23 +90,30 @@ you quit the TUI.
 | Arrow keys or `j` / `k` | Move through a list |
 | `Tab` / `Shift+Tab` | Switch between Tasks, Projects, Tags, Stats, and Settings |
 | `Enter` | Open the selected item |
-| `s` / `n` | Start focus on the selected task / start the next interval |
+| `Space` | Complete or reopen the selected task |
+| `s` / `n` | Start or attach the selected task / start the next interval |
+| `A` | Remove the task from an active focus |
 | `p` / `r` | Pause / resume on the Tasks tab |
 | `S` / `c` | Skip / cancel on the Tasks tab |
-| `b` | Cycle between Overview, Projects, and Tags on the Stats tab |
+| `b` | Cycle between Overview, Projects, Tags, and Estimates on the Stats tab |
 | `d` / `w` / `m` | Show the day, week, or month on the Stats tab |
-| `?` / `q` | Show help / quit |
+| `?` / `q` | Show help for the current tab / quit |
+
+In the task form, use the arrows to choose a due date and enter an optional
+estimate in Pomodoros. New TUI tasks default to **Today**. Select **Project**
+or **Tags** and press `n` to add a name. The new names are saved with the task.
 
 You can also run a focus session entirely from the command line.
 
 ```sh
-shell-modoro task add "Review pull requests"
+shell-modoro task add "Review pull requests" --estimate 3 --due tomorrow
 shell-modoro task list
 # Replace 1 with the ID printed by task add.
 shell-modoro timer start --task-id 1
 shell-modoro timer status
 shell-modoro stats week --by project
 shell-modoro stats week --by tag
+shell-modoro stats week --by estimate
 ```
 
 Omit `--task-id` to start focus without a task. By default, focus lasts 25
@@ -89,9 +124,20 @@ it for the selected task. A skipped interval queues the next phase. A
 canceled interval returns the timer to idle. Only completed focus intervals
 count toward the long break.
 
+To attach a task to a running or paused focus, select it in the TUI and press
+`s`, or run `shell-modoro timer assign --task-id 1`. Press `A` or run
+`shell-modoro timer assign --clear` to remove the association. The whole
+interval is credited to its final task. Reopen a completed task before
+assigning it to focus.
+
 Each project and tag is recorded when a focus interval starts. If a task has
 multiple tags, its full focus time counts under each tag. Earlier sessions
 without recorded tags appear under **No tag**.
+
+The Estimates report compares the latest estimate to all completed focus for
+each estimated task completed during the selected period. A positive
+difference means the work took more Pomodoros than planned. Projects and tags
+in this report use the task's current labels.
 
 ## Settings and desktop integration
 
@@ -160,16 +206,18 @@ JSON responses include a schema `version`, `data`, and `error`. Check the
 process exit status and read `error.code` to handle a failure. Use the IDs
 returned by commands that create a task, project, or tag.
 
-The release bundle includes an agent skill. After extracting it as shown above,
-install it for either or both tools:
+The repository includes an agent skill. Install the copy that matches your
+installed version for either or both tools:
 
 ```sh
+tag="v$(shell-modoro --version | awk '{ print $2 }')"
+skill="https://raw.githubusercontent.com/crisak/shell-modoro/$tag/skills/shell-modoro/SKILL.md"
 # Codex
 mkdir -p "$HOME/.agents/skills/shell-modoro"
-cp "$archive/skills/shell-modoro/SKILL.md" "$HOME/.agents/skills/shell-modoro/"
+curl -fsSL "$skill" -o "$HOME/.agents/skills/shell-modoro/SKILL.md"
 # Claude Code
 mkdir -p "$HOME/.claude/skills/shell-modoro"
-cp "$archive/skills/shell-modoro/SKILL.md" "$HOME/.claude/skills/shell-modoro/"
+curl -fsSL "$skill" -o "$HOME/.claude/skills/shell-modoro/SKILL.md"
 ```
 
 ## Compatibility and contributing
