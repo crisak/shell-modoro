@@ -1,7 +1,7 @@
 //! Persistent timer use cases. Reads never advance the timer.
 use crate::{
     storage,
-    timer::{Phase, Settings, State},
+    timer::{Phase, Settings, State, TransitionError},
 };
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde_json::{Value, json};
@@ -341,6 +341,20 @@ fn replace_task_snapshot(db: &Connection, task: Option<i64>) -> Result<(), Error
     db.execute("UPDATE timer_state SET task_id=?1,task_name=?2,project_id=?3,project_name=?4,snapshot_task_id=?1,snapshot_project_id=?3 WHERE singleton=1", params![task,name,project,project_name])?;
     Ok(())
 }
+fn already_active(phase: Phase, status: &str) -> Error {
+    Error(if phase == Phase::Focus {
+        let resume = if status == "paused" {
+            "`timer resume` to continue it, "
+        } else {
+            ""
+        };
+        format!(
+            "A timer is already {status}; use {resume}`timer switch --task-id N` to move the remaining time to another task, `timer finish` to end the focus early, or `timer cancel`."
+        )
+    } else {
+        format!("A break is already {status}; use `timer skip` to end it or `timer cancel`.")
+    })
+}
 fn begin(db: &Connection, now: &Clock, task: Option<i64>) -> Result<(), Error> {
     let r = load(db)?;
     let p = preferences_db(db)?;
@@ -348,7 +362,8 @@ fn begin(db: &Connection, now: &Clock, task: Option<i64>) -> Result<(), Error> {
     let next = match s {
         State::Idle => Phase::Focus,
         State::Waiting { phase } => phase,
-        _ => return Err(Error("an interval is already active".into())),
+        State::Running { phase, .. } => return Err(already_active(phase, "running")),
+        State::Paused { phase, .. } => return Err(already_active(phase, "paused")),
     };
     if next != Phase::Focus && task.is_some() {
         return Err(Error("a task can only be assigned to focus".into()));
@@ -620,24 +635,18 @@ pub fn command(path: &Path, cmd: &str, task: Option<i64>, now: &Clock) -> Result
             let t = s.resume().map_err(|e| Error(e.to_string()))?;
             store_state(&tx, t.state, now, policy)?;
         }
-        "cancel" | "skip" => {
-            let t = if cmd == "cancel" {
-                s.cancel()
-            } else {
-                s.skip()
-            }
-            .map_err(|e| Error(e.to_string()))?;
-            finish(
-                &tx,
-                &r,
-                now,
-                if cmd == "cancel" {
-                    "canceled"
-                } else {
-                    "skipped"
-                },
-                elapsed(&r, now),
-            )?;
+        "cancel" | "skip" | "finish" => {
+            let ms = elapsed(&r, now);
+            let (t, outcome) = match cmd {
+                "cancel" => (s.cancel(), "canceled"),
+                "skip" => (s.skip(), "skipped"),
+                _ => (
+                    s.finish_early(Duration::from_millis(ms as u64)),
+                    "finished_early",
+                ),
+            };
+            let t = t.map_err(|e| Error(e.to_string()))?;
+            finish(&tx, &r, now, outcome, ms)?;
             store_state(&tx, t.state, now, policy)?;
         }
         _ => return Err(Error("unknown timer command".into())),
@@ -646,7 +655,20 @@ pub fn command(path: &Path, cmd: &str, task: Option<i64>, now: &Clock) -> Result
     status(path, now)
 }
 
+/// Replaces the task of the whole running or paused focus.
 pub fn assign_task(path: &Path, task: Option<i64>, now: &Clock) -> Result<Value, Error> {
+    retarget(path, task, now, false)
+}
+
+/// Moves the rest of a running or paused focus to `task`. The time already
+/// worked closes as a `finished_early` focus on its current task and the
+/// remaining time continues on the same clock as a new focus for `task`. With
+/// nothing worked yet it equals [`assign_task`].
+pub fn switch(path: &Path, task: i64, now: &Clock) -> Result<Value, Error> {
+    retarget(path, Some(task), now, true)
+}
+
+fn retarget(path: &Path, task: Option<i64>, now: &Clock, split: bool) -> Result<Value, Error> {
     let mut db = storage::open_writable(path)?;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     if complete_if_due(&tx, now)? {
@@ -659,10 +681,42 @@ pub fn assign_task(path: &Path, task: Option<i64>, now: &Clock) -> Result<Value,
     let r = load(&tx)?;
     if !matches!(r.status.as_str(), "running" | "paused") || r.phase.as_deref() != Some("focus") {
         return Err(Error(
-            "a task can only be assigned to a running or paused focus".into(),
+            if split {
+                "the remaining time can only be moved during a running or paused focus"
+            } else {
+                "a task can only be assigned to a running or paused focus"
+            }
+            .into(),
         ));
     }
-    replace_task_snapshot(&tx, task)?;
+    let ms = elapsed(&r, now);
+    let continuation = if split {
+        match state(&r)?.split_focus(Duration::from_millis(ms as u64)) {
+            Ok(transition) => Some(transition),
+            Err(TransitionError::NothingElapsed) => None,
+            Err(error) => return Err(Error(error.to_string())),
+        }
+    } else {
+        None
+    };
+    if let Some(transition) = continuation {
+        // The error paths below drop the transaction, which rolls back the
+        // closed half together with the continuation.
+        finish(&tx, &r, now, "finished_early", ms)?;
+        replace_task_snapshot(&tx, task)?;
+        tx.execute(
+            "UPDATE timer_state SET started_wall_ms=?1,accumulated_ms=0 WHERE singleton=1",
+            [now.wall_ms],
+        )?;
+        store_state(
+            &tx,
+            transition.state,
+            now,
+            r.policy.as_deref().unwrap_or("continue"),
+        )?;
+    } else {
+        replace_task_snapshot(&tx, task)?;
+    }
     tx.commit()?;
     status(path, now)
 }
@@ -751,7 +805,7 @@ pub fn metrics(
     } = period_bounds(period, date)?;
     if !storage::database_path(path).exists() {
         return Ok(
-            json!({"period":period,"start_date":start.to_string(),"end_date_exclusive":end.to_string(),"completed_focus":0,"completed_breaks":0,"focus_seconds":0,"outcomes":{"completed":0,"canceled":0,"skipped":0},"by_task":[],"by_project":[],"by_tag":[]}),
+            json!({"period":period,"start_date":start.to_string(),"end_date_exclusive":end.to_string(),"completed_focus":0,"completed_breaks":0,"focus_seconds":0,"outcomes":{"completed":0,"canceled":0,"skipped":0,"finished_early":0},"by_task":[],"by_project":[],"by_tag":[]}),
         );
     }
     let db = storage::open_read_only(path)?;
@@ -803,7 +857,8 @@ pub fn metrics(
     let mut segments = db.prepare_cached(
         "SELECT started_at_ms,ended_at_ms FROM session_segments WHERE session_id=?1 AND ended_at_ms>?2 AND started_at_ms<?3",
     )?;
-    let (mut completed, mut canceled, mut skipped, mut focus, mut millis) = (0, 0, 0, 0, 0_i64);
+    let (mut completed, mut canceled, mut skipped, mut finished_early, mut focus, mut millis) =
+        (0, 0, 0, 0, 0, 0_i64);
     for row in rows {
         let (id, phase, outcome, ended, task, task_name, project, project_name) = row?;
         let finished_in_period = (from..to).contains(&ended);
@@ -817,10 +872,12 @@ pub fn metrics(
                 }
                 "canceled" => canceled += 1,
                 "skipped" => skipped += 1,
+                "finished_early" => finished_early += 1,
                 _ => {}
             }
         }
-        if phase == "focus" && outcome == "completed" {
+        if phase == "focus" && matches!(outcome.as_str(), "completed" | "finished_early") {
+            let counts_as_pomodoro = u64::from(finished_in_period && outcome == "completed");
             let mut time_in_period = 0_i64;
             for pair in segments.query_map(params![id, from, to], |r| {
                 Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
@@ -847,7 +904,7 @@ pub fn metrics(
                 tags
             } {
                 let entry = breakdown_by_tag.entry(key).or_insert((0_u64, 0_i64));
-                entry.0 += u64::from(finished_in_period);
+                entry.0 += counts_as_pomodoro;
                 entry.1 += time_in_period;
             }
             for (groups, key, name) in [
@@ -855,7 +912,7 @@ pub fn metrics(
                 (&mut breakdown_by_project, project, project_name),
             ] {
                 let entry = groups.entry((key, name)).or_insert((0, 0_i64));
-                entry.0 += u64::from(finished_in_period);
+                entry.0 += counts_as_pomodoro;
                 entry.1 += time_in_period;
             }
         }
@@ -866,7 +923,7 @@ pub fn metrics(
         }).collect::<Vec<_>>()
     };
     Ok(
-        json!({"period":period,"start_date":start.to_string(),"end_date_exclusive":end.to_string(),"completed_focus":focus,"completed_breaks":completed-focus,"focus_seconds":millis/1000,"outcomes":{"completed":completed,"canceled":canceled,"skipped":skipped},"by_task":breakdown(breakdown_by_task),"by_project":breakdown(breakdown_by_project),"by_tag":breakdown(breakdown_by_tag)}),
+        json!({"period":period,"start_date":start.to_string(),"end_date_exclusive":end.to_string(),"completed_focus":focus,"completed_breaks":completed-focus,"focus_seconds":millis/1000,"outcomes":{"completed":completed,"canceled":canceled,"skipped":skipped,"finished_early":finished_early},"by_task":breakdown(breakdown_by_task),"by_project":breakdown(breakdown_by_project),"by_tag":breakdown(breakdown_by_tag)}),
     )
 }
 
@@ -875,6 +932,8 @@ pub struct EstimateTotals {
     pub tasks: usize,
     pub estimated: i64,
     pub actual: i64,
+    /// Seconds spent in completed and early-finished focus.
+    pub worked_seconds: i64,
 }
 
 impl EstimateTotals {
@@ -890,6 +949,7 @@ impl EstimateTotals {
         self.tasks += 1;
         self.estimated += task.estimated;
         self.actual += task.actual;
+        self.worked_seconds += task.worked_seconds;
     }
 }
 
@@ -899,6 +959,8 @@ pub struct TaskEstimate {
     pub title: String,
     pub estimated: i64,
     pub actual: i64,
+    /// Seconds spent in completed and early-finished focus.
+    pub worked_seconds: i64,
 }
 
 impl TaskEstimate {
@@ -946,6 +1008,9 @@ pub fn estimate_metrics(
         "SELECT t.id,t.title,t.estimate,p.name,(
              SELECT count(*) FROM sessions
              WHERE snapshot_task_id=t.id AND phase='focus' AND outcome='completed'
+         ),(
+             SELECT coalesce(sum(elapsed_ms),0)/1000 FROM sessions
+             WHERE snapshot_task_id=t.id AND phase='focus' AND outcome IN ('completed','finished_early')
          ) FROM tasks t LEFT JOIN projects p ON p.id=t.project_id
          WHERE t.status='completed' AND t.estimate IS NOT NULL
            AND t.completed_at_ms>=?1 AND t.completed_at_ms<?2
@@ -958,6 +1023,7 @@ pub fn estimate_metrics(
                 title: r.get(1)?,
                 estimated: r.get(2)?,
                 actual: r.get(4)?,
+                worked_seconds: r.get(5)?,
             },
             r.get::<_, Option<String>>(3)?,
         ))
