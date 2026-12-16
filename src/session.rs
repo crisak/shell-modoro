@@ -341,9 +341,13 @@ fn begin(db: &Connection, now: &Clock, task: Option<i64>) -> Result<(), Error> {
         .start(next, &settings(&p)?)
         .map_err(|e| Error(e.to_string()))?;
     db.execute("DELETE FROM timer_segments", [])?;
+    db.execute("DELETE FROM timer_tags", [])?;
+    if let Some(id) = task {
+        db.execute("INSERT INTO timer_tags(id,name) SELECT tags.id,tags.name FROM tags JOIN task_tags ON tags.id=task_tags.tag_id WHERE task_tags.task_id=?1", [id])?;
+    }
     let (name, project, project_name) =
         info.map_or((None, None, None), |(n, p, pn)| (Some(n), p, pn));
-    db.execute("UPDATE timer_state SET task_id=?1,task_name=?2,project_id=?3,project_name=?4,started_wall_ms=?5,accumulated_ms=0 WHERE singleton=1",params![task,name,project,project_name,now.wall_ms])?;
+    db.execute("UPDATE timer_state SET task_id=?1,task_name=?2,project_id=?3,project_name=?4,started_wall_ms=?5,accumulated_ms=0,snapshot_task_id=?1,snapshot_project_id=?3 WHERE singleton=1",params![task,name,project,project_name,now.wall_ms])?;
     store_state(db, t.state, now, &p["interruption"])
 }
 fn finish(
@@ -357,6 +361,12 @@ fn finish(
     let total = (r.accumulated + elapsed_ms).min(r.duration);
     db.execute("INSERT INTO sessions(task_id,project_id,task_name,project_name,phase,outcome,duration_ms,elapsed_ms,started_at_ms,ended_at_ms) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",params![r.task,r.project,r.task_name,r.project_name,r.phase,outcome,r.duration,total,r.started,now.wall_ms.max(r.started)])?;
     let id = db.last_insert_rowid();
+    db.execute("UPDATE sessions SET snapshot_task_id=(SELECT snapshot_task_id FROM timer_state), snapshot_project_id=(SELECT snapshot_project_id FROM timer_state) WHERE id=?1", [id])?;
+    db.execute(
+        "INSERT INTO session_tags(session_id,id,name) SELECT ?1,id,name FROM timer_tags",
+        [id],
+    )?;
+    db.execute("DELETE FROM timer_tags", [])?;
     db.execute("INSERT INTO session_segments(session_id,started_at_ms,ended_at_ms) SELECT ?1,started_at_ms,ended_at_ms FROM timer_segments",[id])?;
     db.execute("DELETE FROM timer_segments", [])?;
     if outcome == "completed" {
@@ -513,7 +523,7 @@ pub fn next_wakeup(path: &Path, now: &Clock) -> Result<Option<Duration>, Error> 
 pub fn status(path: &Path, now: &Clock) -> Result<Value, Error> {
     if !storage::database_path(path).exists() {
         return Ok(
-            json!({"status":"idle","phase":null,"remaining_seconds":0,"duration_seconds":0,"task_id":null,"bar_enabled":true}),
+            json!({"status":"idle","phase":null,"remaining_seconds":0,"duration_seconds":0,"task_id":null,"task_name":null,"bar_enabled":true}),
         );
     }
     let db = storage::open_read_only(path)?;
@@ -533,7 +543,7 @@ pub fn status(path: &Path, now: &Clock) -> Result<Value, Error> {
         &r.status
     };
     Ok(
-        json!({"status":projected_status,"phase":r.phase,"remaining_seconds":(left+999)/1000,"duration_seconds":r.duration/1000,"task_id":r.task,"bar_enabled":bar_enabled}),
+        json!({"status":projected_status,"phase":r.phase,"remaining_seconds":(left+999)/1000,"duration_seconds":r.duration/1000,"task_id":r.task,"task_name":r.task_name,"bar_enabled":bar_enabled}),
     )
 }
 
@@ -667,18 +677,30 @@ pub fn metrics(
     let (from, to) = (boundary(start)?, boundary(end)?);
     if !storage::database_path(path).exists() {
         return Ok(
-            json!({"period":period,"start_date":start.to_string(),"end_date_exclusive":end.to_string(),"completed_focus":0,"completed_breaks":0,"focus_seconds":0,"outcomes":{"completed":0,"canceled":0,"skipped":0},"by_task":[],"by_project":[]}),
+            json!({"period":period,"start_date":start.to_string(),"end_date_exclusive":end.to_string(),"completed_focus":0,"completed_breaks":0,"focus_seconds":0,"outcomes":{"completed":0,"canceled":0,"skipped":0},"by_task":[],"by_project":[],"by_tag":[]}),
         );
     }
     let db = storage::open_read_only(path)?;
-    let mut q = db.prepare(
-        "SELECT id,phase,outcome,ended_at_ms,task_id,task_name,project_id,project_name
-         FROM sessions WHERE (?1 IS NULL OR task_id=?1) AND (?2 IS NULL OR project_id=?2)
+    let version: i64 = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
+    let (task_filter, project_filter) = if version >= 4 {
+        ("snapshot_task_id", "snapshot_project_id")
+    } else {
+        ("task_id", "project_id")
+    };
+    let ids = if version >= 4 {
+        "snapshot_task_id,task_name,snapshot_project_id,project_name"
+    } else {
+        "task_id,task_name,project_id,project_name"
+    };
+    let sql = format!(
+        "SELECT id,phase,outcome,ended_at_ms,{ids}
+         FROM sessions WHERE (?1 IS NULL OR {task_filter}=?1) AND (?2 IS NULL OR {project_filter}=?2)
          AND (?3 IS NULL OR phase=?3) AND (?4 IS NULL OR outcome=?4)
          AND (ended_at_ms >= ?5 AND ended_at_ms < ?6 OR
               EXISTS (SELECT 1 FROM session_segments
-                      WHERE session_id=sessions.id AND ended_at_ms>?5 AND started_at_ms<?6))",
-    )?;
+                      WHERE session_id=sessions.id AND ended_at_ms>?5 AND started_at_ms<?6))"
+    );
+    let mut q = db.prepare(&sql)?;
     let rows = q.query_map(
         params![
             filter.task_id,
@@ -703,6 +725,7 @@ pub fn metrics(
     )?;
     let mut breakdown_by_task = BTreeMap::new();
     let mut breakdown_by_project = BTreeMap::new();
+    let mut breakdown_by_tag = BTreeMap::new();
     let mut segments = db.prepare_cached(
         "SELECT started_at_ms,ended_at_ms FROM session_segments WHERE session_id=?1 AND ended_at_ms>?2 AND started_at_ms<?3",
     )?;
@@ -732,6 +755,27 @@ pub fn metrics(
                 time_in_period += (b.min(to) - a.max(from)).max(0);
             }
             millis += time_in_period;
+            let tags = if version >= 4 {
+                let mut query = db.prepare_cached(
+                    "SELECT id,name FROM session_tags WHERE session_id=?1 ORDER BY id",
+                )?;
+                query
+                    .query_map([id], |r| {
+                        Ok((Some(r.get::<_, i64>(0)?), Some(r.get::<_, String>(1)?)))
+                    })?
+                    .collect::<Result<Vec<_>, _>>()?
+            } else {
+                Vec::new()
+            };
+            for key in if tags.is_empty() {
+                vec![(None, None)]
+            } else {
+                tags
+            } {
+                let entry = breakdown_by_tag.entry(key).or_insert((0_u64, 0_i64));
+                entry.0 += u64::from(finished_in_period);
+                entry.1 += time_in_period;
+            }
             for (groups, key, name) in [
                 (&mut breakdown_by_task, task, task_name),
                 (&mut breakdown_by_project, project, project_name),
@@ -748,6 +792,6 @@ pub fn metrics(
         }).collect::<Vec<_>>()
     };
     Ok(
-        json!({"period":period,"start_date":start.to_string(),"end_date_exclusive":end.to_string(),"completed_focus":focus,"completed_breaks":completed-focus,"focus_seconds":millis/1000,"outcomes":{"completed":completed,"canceled":canceled,"skipped":skipped},"by_task":breakdown(breakdown_by_task),"by_project":breakdown(breakdown_by_project)}),
+        json!({"period":period,"start_date":start.to_string(),"end_date_exclusive":end.to_string(),"completed_focus":focus,"completed_breaks":completed-focus,"focus_seconds":millis/1000,"outcomes":{"completed":completed,"canceled":canceled,"skipped":skipped},"by_task":breakdown(breakdown_by_task),"by_project":breakdown(breakdown_by_project),"by_tag":breakdown(breakdown_by_tag)}),
     )
 }

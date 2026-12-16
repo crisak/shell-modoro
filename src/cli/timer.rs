@@ -65,6 +65,8 @@ impl From<FilterArgs> for HistoryFilter {
 pub struct PeriodArgs {
     #[arg(long)]
     pub date: Option<String>,
+    #[arg(long, value_parser = ["project", "tag"])]
+    pub by: Option<String>,
     #[command(flatten)]
     pub filter: FilterArgs,
 }
@@ -127,7 +129,17 @@ pub fn timer(path: &Path, args: TimerArgs) -> CliResult {
         TimerCommand::Cancel => session::command(path, "cancel", None, &now),
         TimerCommand::Skip => session::command(path, "skip", None, &now),
     };
-    result.map(output).map_err(err)
+    result
+        .map(|data| {
+            let mut rendered = data.clone();
+            if let Some(fields) = rendered.as_object_mut() {
+                fields.remove("task_name");
+            }
+            let mut result = output(rendered);
+            result.data = data;
+            result
+        })
+        .map_err(err)
 }
 pub fn config(path: &Path, args: ConfigArgs) -> CliResult {
     match args.command {
@@ -176,9 +188,16 @@ pub fn stats(path: &Path, args: StatsArgs) -> CliResult {
             .map_err(|e| CliError::new("invalid_date", e.to_string()))?,
         None => chrono::Local::now().date_naive(),
     };
-    session::metrics(path, period, date, &a.filter.into())
-        .map(output)
-        .map_err(err)
+    let data = session::metrics(path, period, date, &a.filter.into()).map_err(err)?;
+    let mut rendered = data.clone();
+    if let Some(by) = a.by {
+        rendered = rendered[format!("by_{by}")].clone();
+    } else if let Some(fields) = rendered.as_object_mut() {
+        fields.remove("by_tag");
+    }
+    let mut result = output(rendered);
+    result.data = data;
+    Ok(result)
 }
 pub fn history(path: &Path, args: HistoryArgs) -> CliResult {
     let (filter, id) = match args.command {

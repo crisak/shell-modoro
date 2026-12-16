@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use rusqlite::{Connection, OpenFlags, TransactionBehavior};
 
-pub const SCHEMA_VERSION: i64 = 3;
+pub const SCHEMA_VERSION: i64 = 4;
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub fn database_path(data_dir: &Path) -> PathBuf {
@@ -106,6 +106,10 @@ pub fn open_writable(data_dir: &Path) -> Result<Connection, StorageError> {
             transaction.execute_batch(include_str!("migrations/003-timer.sql"))?;
             transaction.pragma_update(None, "user_version", 3)?;
         }
+        if version < 4 {
+            transaction.execute_batch(include_str!("migrations/004-breakdowns.sql"))?;
+            transaction.pragma_update(None, "user_version", 4)?;
+        }
         transaction.commit()?;
     }
     connection.pragma_update(None, "journal_mode", "WAL")?;
@@ -118,7 +122,7 @@ pub fn open_read_only(data_dir: &Path) -> Result<Connection, StorageError> {
         Connection::open_with_flags(database_path(data_dir), OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     configure(&connection)?;
     let version: i64 = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
-    if version != SCHEMA_VERSION {
+    if !(3..=SCHEMA_VERSION).contains(&version) {
         return Err(StorageError::UnsupportedSchema(version));
     }
     Ok(connection)

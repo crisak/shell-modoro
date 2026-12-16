@@ -90,3 +90,101 @@ fn run(profile: &Path, args: &[&str]) -> Value {
     assert!(output.status.success(), "{:?}", output);
     serde_json::from_slice::<Value>(&output.stdout).unwrap()["data"].clone()
 }
+
+#[test]
+fn paused_tag_snapshots_survive_backup_and_legacy_import() {
+    use shell_modoro::storage;
+    let root = tempfile::tempdir().unwrap();
+    let source = root.path().join("source");
+    let restored = root.path().join("restored");
+    let file = root.path().join("backup.json");
+    let legacy = root.path().join("legacy.json");
+    let db = storage::open_writable(&source).unwrap();
+    db.execute_batch("INSERT INTO tasks(title) VALUES('Task'); INSERT INTO tags(name) VALUES('Tag'); INSERT INTO task_tags VALUES(1,1);").unwrap();
+    drop(db);
+    let start = session::Clock::system().unwrap();
+    session::command(&source, "start", Some(1), &start).unwrap();
+    session::command(&source, "pause", None, &start).unwrap();
+    backup::export(&source, &file, false).unwrap();
+    backup::import(&restored, &file).unwrap();
+    let db = storage::open_read_only(&restored).unwrap();
+    assert_eq!(
+        db.query_row("SELECT name FROM timer_tags WHERE id=1", [], |r| r
+            .get::<_, String>(0))
+            .unwrap(),
+        "Tag"
+    );
+    drop(db);
+    assert_eq!(
+        session::status(&restored, &start).unwrap()["task_name"],
+        "Task"
+    );
+    let mut data: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    let object = data.as_object_mut().unwrap();
+    object.remove("session_tags");
+    object.remove("timer_tags");
+    for table in ["sessions", "timer_state"] {
+        for row in object[table].as_array_mut().unwrap() {
+            row.as_object_mut().unwrap().remove("snapshot_task_id");
+            row.as_object_mut().unwrap().remove("snapshot_project_id");
+        }
+    }
+    std::fs::write(&legacy, data.to_string()).unwrap();
+    backup::import(&root.path().join("legacy"), &legacy).unwrap();
+}
+
+#[test]
+fn version_three_read_only_metrics_and_export_do_not_migrate() {
+    use shell_modoro::storage;
+    let root = tempfile::tempdir().unwrap();
+    let profile = root.path().join("v3");
+    std::fs::create_dir(&profile).unwrap();
+    let db = rusqlite::Connection::open(storage::database_path(&profile)).unwrap();
+    db.execute_batch("CREATE TABLE projects (id INTEGER PRIMARY KEY AUTOINCREMENT CHECK(id>0),name TEXT NOT NULL UNIQUE COLLATE BINARY);").unwrap();
+    db.execute_batch(include_str!("../src/migrations/002-catalog.sql"))
+        .unwrap();
+    db.execute_batch(include_str!("../src/migrations/003-timer.sql"))
+        .unwrap();
+    db.execute_batch("INSERT INTO sessions(phase,outcome,duration_ms,elapsed_ms,started_at_ms,ended_at_ms) VALUES('focus','completed',60000,60000,1000,61000); INSERT INTO session_segments(session_id,started_at_ms,ended_at_ms) VALUES(1,1000,61000); PRAGMA user_version=3;").unwrap();
+    drop(db);
+    let date = chrono::DateTime::from_timestamp_millis(61000)
+        .unwrap()
+        .with_timezone(&chrono::Local)
+        .date_naive();
+    let metrics = session::metrics(&profile, "day", date, &Default::default()).unwrap();
+    assert_eq!(metrics["by_tag"][0]["id"], Value::Null);
+    assert_eq!(metrics["by_tag"][0]["focus_seconds"], 60);
+    backup::export(&profile, &root.path().join("v3.json"), false).unwrap();
+    assert_eq!(storage::schema_version(&profile).unwrap(), 3);
+    backup::import(&root.path().join("imported"), &root.path().join("v3.json")).unwrap();
+    assert_eq!(storage::schema_version(&profile).unwrap(), 3);
+    storage::open_writable(&profile).unwrap();
+    assert_eq!(storage::schema_version(&profile).unwrap(), 4);
+}
+
+#[test]
+fn stats_breakdown_option_preserves_json_and_default_text() {
+    let root = tempfile::tempdir().unwrap();
+    let json = run(root.path(), &["stats", "week", "--by", "tag"]);
+    assert_eq!(json["by_tag"], serde_json::json!([]));
+    assert_eq!(json["by_project"], serde_json::json!([]));
+    let invoke = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_shell-modoro"))
+            .arg("--data-dir")
+            .arg(root.path())
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let default = invoke(&["stats", "week"]);
+    assert!(default.status.success());
+    assert!(!String::from_utf8_lossy(&default.stdout).contains("by_tag"));
+    let tag = invoke(&["stats", "week", "--by", "tag"]);
+    assert!(tag.status.success());
+    assert!(String::from_utf8_lossy(&tag.stdout).contains("No results."));
+    assert!(
+        !invoke(&["stats", "week", "--by", "unknown"])
+            .status
+            .success()
+    );
+}

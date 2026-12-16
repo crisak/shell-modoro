@@ -214,18 +214,19 @@ fn migration_preserves_existing_projects_and_rejects_future_versions() {
     let v: i64 = db
         .pragma_query_value(None, "user_version", |r| r.get(0))
         .unwrap();
-    assert_eq!(v, 3);
-    db.pragma_update(None, "user_version", 4).unwrap();
+    assert_eq!(v, storage::SCHEMA_VERSION);
+    db.pragma_update(None, "user_version", storage::SCHEMA_VERSION + 1)
+        .unwrap();
     drop(db);
     assert!(matches!(
         storage::open_writable(dir.path()),
-        Err(storage::StorageError::UnsupportedSchema(4))
+        Err(storage::StorageError::UnsupportedSchema(v)) if v == storage::SCHEMA_VERSION + 1
     ));
     let db = rusqlite::Connection::open(path).unwrap();
     let v: i64 = db
         .pragma_query_value(None, "user_version", |r| r.get(0))
         .unwrap();
-    assert_eq!(v, 4);
+    assert_eq!(v, storage::SCHEMA_VERSION + 1);
 }
 #[test]
 fn concurrent_starts_allow_exactly_one_active_interval() {
@@ -264,4 +265,44 @@ fn backwards_wall_clock_never_ends_session_before_start() {
     session::command(p, "cancel", None, &clock(900_000, 2000, 2000, "a")).unwrap();
     let h = session::history(p, &HistoryFilter::default(), None).unwrap();
     assert!(h[0]["ended_at_ms"].as_i64().unwrap() >= h[0]["started_at_ms"].as_i64().unwrap());
+}
+
+#[test]
+fn breakdowns_preserve_start_snapshots_after_catalog_deletion() {
+    use chrono::{Local, TimeZone};
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path();
+    let db = storage::open_writable(p).unwrap();
+    db.execute_batch("INSERT INTO projects(name) VALUES('Project'); INSERT INTO tasks(title,project_id) VALUES('Task',1); INSERT INTO tags(name) VALUES('First'),('Second'); INSERT INTO task_tags(task_id,tag_id) VALUES(1,1),(1,2);").unwrap();
+    drop(db);
+    let midnight = Local
+        .with_ymd_and_hms(2026, 2, 4, 0, 0, 0)
+        .single()
+        .unwrap()
+        .timestamp_millis();
+    let start = clock(midnight - 30_000, 1000, 1000, "a");
+    session::set_preference(p, "focus_minutes", Some("1")).unwrap();
+    session::command(p, "start", Some(1), &start).unwrap();
+    let db = storage::open_writable(p).unwrap();
+    db.execute_batch("UPDATE tasks SET title='Changed'; UPDATE tags SET name='Changed' WHERE id=1; DELETE FROM tasks; DELETE FROM projects; DELETE FROM tags;").unwrap();
+    drop(db);
+    assert_eq!(session::status(p, &start).unwrap()["task_name"], "Task");
+    session::tick(p, &clock(midnight + 30_000, 61_000, 61_000, "a")).unwrap();
+    let date = chrono::NaiveDate::from_ymd_opt(2026, 2, 3).unwrap();
+    let a = session::metrics(p, "day", date, &HistoryFilter::default()).unwrap();
+    assert_eq!(
+        a["by_project"][0],
+        serde_json::json!({"id":1,"name":"Project","completed_focus":0,"focus_seconds":30})
+    );
+    assert_eq!(
+        a["by_tag"],
+        serde_json::json!([{"id":1,"name":"First","completed_focus":0,"focus_seconds":30},{"id":2,"name":"Second","completed_focus":0,"focus_seconds":30}])
+    );
+    let filter = HistoryFilter {
+        project_id: Some(1),
+        ..Default::default()
+    };
+    let b = session::metrics(p, "day", date.succ_opt().unwrap(), &filter).unwrap();
+    assert_eq!(b["focus_seconds"], 30);
+    assert_eq!(b["by_tag"][0]["completed_focus"], 1);
 }

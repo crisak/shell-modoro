@@ -40,8 +40,13 @@ const TABLES: &[Table] = &[
     },
     Table {
         name: "sessions",
-        columns: "id,task_id,project_id,task_name,project_name,phase,outcome,duration_ms,elapsed_ms,started_at_ms,ended_at_ms",
+        columns: "id,task_id,project_id,task_name,project_name,phase,outcome,duration_ms,elapsed_ms,started_at_ms,ended_at_ms,snapshot_task_id,snapshot_project_id",
         order: "id",
+    },
+    Table {
+        name: "session_tags",
+        columns: "session_id,id,name",
+        order: "session_id,id",
     },
     Table {
         name: "session_segments",
@@ -55,8 +60,13 @@ const TABLES: &[Table] = &[
     },
     Table {
         name: "timer_state",
-        columns: "singleton,status,phase,duration_ms,remaining_ms,cadence,task_id,task_name,project_id,project_name,started_wall_ms,accumulated_ms,interruption",
+        columns: "singleton,status,phase,duration_ms,remaining_ms,cadence,task_id,task_name,project_id,project_name,started_wall_ms,accumulated_ms,interruption,snapshot_task_id,snapshot_project_id",
         order: "singleton",
+    },
+    Table {
+        name: "timer_tags",
+        columns: "id,name",
+        order: "id",
     },
     Table {
         name: "timer_segments",
@@ -168,17 +178,28 @@ fn snapshot(db: &Connection) -> Result<Value> {
     let mut document = empty_snapshot();
     let (progress, portable_segment) =
         crate::session::export_progress(db, &crate::session::Clock::system()?)?;
+    let version: i64 = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
     for table in TABLES {
+        if version < 4 && matches!(table.name, "session_tags" | "timer_tags") {
+            continue;
+        }
+        let columns = if version < 4 {
+            table
+                .columns
+                .trim_end_matches(",snapshot_task_id,snapshot_project_id")
+        } else {
+            table.columns
+        };
         let sql = format!(
             "SELECT {} FROM {} ORDER BY {}",
-            table.columns, table.name, table.order
+            columns, table.name, table.order
         );
         let mut statement = db.prepare(&sql)?;
         let mut result = statement.query([])?;
         let mut records = Vec::new();
         while let Some(row) = result.next()? {
             let mut record = Map::new();
-            for (index, name) in table.columns.split(',').enumerate() {
+            for (index, name) in columns.split(',').enumerate() {
                 let value = match row.get::<_, SqlValue>(index)? {
                     SqlValue::Null => Value::Null,
                     SqlValue::Integer(value) => json!(value),
@@ -233,12 +254,20 @@ fn validate_snapshot(data: &Value) -> Result<Vec<Vec<Vec<SqlValue>>>> {
     if document.get("version").and_then(Value::as_u64) != Some(1) {
         return Err(invalid("Unsupported backup format version."));
     }
-    if document.len() != TABLES.len() + 1 {
+    if document
+        .keys()
+        .any(|key| key != "version" && !TABLES.iter().any(|table| table.name == key))
+    {
         return Err(invalid("The backup has unexpected or missing sections."));
     }
     TABLES
         .iter()
         .map(|table| {
+            if matches!(table.name, "session_tags" | "timer_tags")
+                && !document.contains_key(table.name)
+            {
+                return Ok(Vec::new());
+            }
             let rows = document
                 .get(table.name)
                 .and_then(Value::as_array)
@@ -266,7 +295,15 @@ fn validate_row(table: &Table, data: &Value) -> Result<Vec<SqlValue>> {
             "The backup contains a profile-specific preference.",
         ));
     }
-    let get = |key: &str| row.get(key).unwrap_or(&Value::Null);
+    let get = |key: &str| {
+        row.get(key)
+            .or_else(|| match key {
+                "snapshot_task_id" => row.get("task_id"),
+                "snapshot_project_id" => row.get("project_id"),
+                _ => None,
+            })
+            .unwrap_or(&Value::Null)
+    };
     let whole = |key: &str| get(key).as_i64();
     let text = |key: &str| get(key).as_str();
     if table.name == "preferences" {
@@ -339,7 +376,13 @@ fn validate_row(table: &Table, data: &Value) -> Result<Vec<SqlValue>> {
                 Value::Null
                     if matches!(
                         column,
-                        "task_id" | "project_id" | "due_date" | "task_name" | "project_name"
+                        "task_id"
+                            | "project_id"
+                            | "snapshot_task_id"
+                            | "snapshot_project_id"
+                            | "due_date"
+                            | "task_name"
+                            | "project_name"
                     ) || table.name == "timer_state"
                         && !matches!(column, "singleton" | "status" | "accumulated_ms") =>
                 {
