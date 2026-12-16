@@ -444,7 +444,10 @@ fn valid_text(column: &str, value: &str) -> bool {
     match column {
         "name" | "title" => !value.trim().is_empty() && !value.chars().any(char::is_control),
         "phase" => matches!(value, "focus" | "short_break" | "long_break"),
-        "outcome" => matches!(value, "completed" | "canceled" | "skipped"),
+        "outcome" => matches!(
+            value,
+            "completed" | "canceled" | "skipped" | "finished_early"
+        ),
         "interruption" => matches!(value, "continue" | "pause"),
         "due_date" => chrono::NaiveDate::parse_from_str(value, "%Y-%m-%d")
             .is_ok_and(|date| value.len() == 10 && value == date.format("%Y-%m-%d").to_string()),
