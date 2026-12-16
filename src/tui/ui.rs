@@ -1106,6 +1106,9 @@ fn draw_settings(app: &mut App, frame: &mut Frame, area: Rect) {
     }
 }
 
+/// Appended to a Settings notice that does not fit the footer.
+const DETAILS_HINT: &str = " (i)";
+
 fn draw_footer(app: &App, frame: &mut Frame, area: Rect) {
     let (text, style) = if let Some(n) = &app.notice {
         (
@@ -1120,6 +1123,16 @@ fn draw_footer(app: &App, frame: &mut Frame, area: Rect) {
         (e.clone(), Style::new().fg(app.palette.error))
     } else {
         (String::new(), Style::new())
+    };
+    // A long Settings notice keeps its start and points to the details key.
+    let text = if app.tab == Tab::Settings && text.chars().count() > usize::from(area.width) {
+        let start = clip(
+            text,
+            usize::from(area.width).saturating_sub(DETAILS_HINT.len()),
+        );
+        format!("{start}{DETAILS_HINT}")
+    } else {
+        text
     };
     let wide = area.width >= 90;
     let hints = match (app.tab, wide) {

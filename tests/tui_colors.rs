@@ -155,6 +155,12 @@ fn fixture() -> Fixture {
                 value: PrefValue::Bool(false),
                 help: String::new(),
             },
+            Pref {
+                key: "auto_advance".into(),
+                label: "Automatic".into(),
+                value: PrefValue::Bool(false),
+                help: String::new(),
+            },
         ],
         ..Default::default()
     }));
@@ -435,4 +441,28 @@ fn the_layout_keeps_its_text_at_40_and_100_columns() {
         assert!(screen.contains("Behind"), "{width}: {screen}");
         assert!(screen.contains("Tasks"), "{width}: {screen}");
     }
+}
+
+#[test]
+fn a_long_settings_notice_keeps_its_start_and_points_to_details_when_narrow() {
+    let mut f = fixture();
+    while f.app.tab() != Tab::Settings {
+        press(&mut f.app, KeyCode::Tab);
+    }
+    press(&mut f.app, KeyCode::Down);
+    press(&mut f.app, KeyCode::Down);
+    press(&mut f.app, KeyCode::Right);
+    let full = "On: each finished focus or break starts the next one by itself";
+
+    let narrow = text(&render(&mut f.app, 40, 24));
+    let line = narrow
+        .lines()
+        .find(|line| line.starts_with("On: each"))
+        .unwrap_or_else(|| panic!("{narrow}"));
+    assert_eq!(line.chars().count(), 40, "{line}");
+    assert!(line.ends_with("… (i)"), "{line}");
+
+    let wide = text(&render(&mut f.app, 100, 24));
+    assert!(wide.contains(full), "{wide}");
+    assert!(!wide.contains("(i)"), "{wide}");
 }
