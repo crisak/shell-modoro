@@ -55,7 +55,3 @@ Use title-only Conventional Commits in English, such as
 `feat(timer): add pause transition`. Write an imperative subject of up to 72
 characters. Omit the body, footers and trailers. Keep each commit buildable
 and cover its behavior with the smallest relevant checks.
-
-`PLAN.md` is private and ignored. Keep it and any copies out of commits and
-review artifacts. Publishing the project requires an approved license and
-remote destination.

@@ -7,9 +7,8 @@ worker. Write code, product text, public documentation and commits in English.
 ## Start here
 
 - Read [CONTRIBUTING.md](CONTRIBUTING.md) for setup, checks and the Orca workflow.
-- `PLAN.md` is the coordinator's local implementation plan. Keep it outside the
-  Git index, branches and pull requests. In an Orca worktree, use the assigned
-  brief and the tracked contracts in [docs/development.md](docs/development.md).
+- In an Orca worktree, use the assigned brief and the contracts in
+  [docs/development.md](docs/development.md).
   Ask the coordinator for missing requirements before making a contract change.
 - Trace the entry point, rule owner, transaction and external effects before
   changing a product behavior. Add dependencies and modules when a real use
