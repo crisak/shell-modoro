@@ -30,10 +30,9 @@ without changing them. Create new profile directories and database files with
 private permissions on Linux and preserve permissions on existing paths.
 
 The first migration creates `projects` with a positive SQLite integer ID and
-a unique name. An application write trims surrounding whitespace and rejects an
-empty name. Name comparisons are case-sensitive. The storage slice owns the
-migration. Task relationships and project commands will extend it in subsequent
-slices.
+a unique name. Automatically assigned IDs are never reused after deletion. An
+application write trims surrounding whitespace and rejects an empty name.
+Name comparisons are case-sensitive. The storage slice owns the migration.
 
 ## First timer slice
 
@@ -44,14 +43,14 @@ own task eligibility, the time source, persistence and notifications. Use
 `Duration` for lengths and caller-supplied elapsed time for transitions.
 
 Start from idle with focus or from waiting with its pending phase. Snapshot the
-duration for a running interval. Pause preserves the remaining time, resume
-continues it, and running or paused state blocks another start. Cancel returns
-to idle. Skip from an active focus proposes a short break, and skip from a
-break proposes focus. Skip and cancel produce their respective result without
-counting a completed focus. Only an elapsed running interval produces a
+duration and long-break cadence for the interval. Pause preserves the remaining
+time, resume continues it, and running or paused state blocks another start.
+Cancel returns to idle. Skip from an active focus proposes a short break, and
+skip from a break proposes focus. Skip and cancel produce their respective
+results without counting a completed focus. Only an elapsed interval produces a
 completed result. A finished or skipped break proposes focus. A completed focus
-proposes a long break at the configured cadence, using the committed count of
-completed foci including this completion. Otherwise it proposes a short break.
+proposes a long break at the snapshotted cadence, using the committed count of
+completed foci plus this completion. Otherwise it proposes a short break.
 Start the pending phase explicitly in this slice. Automatic advance and clock
 recovery will use this contract when persistence is in place.
 
