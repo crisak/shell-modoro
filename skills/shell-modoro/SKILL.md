@@ -77,14 +77,19 @@ names the options: switch, finish or cancel a running or paused focus (resume
 a paused one), or skip or cancel a break. Query `timer status` first.
 
 Task JSON includes `focus_seconds`, the logged focus time in seconds, completed
-and finished early. It excludes the interval that is running. `task show`
-prints `Worked: 1h 35m, 3 pomodoros (3/4 estimated)`, and the estimate part
-appears only for a task with an estimate. In stats JSON, `outcomes` includes
-`finished_early`. `focus_seconds` and the totals in `by_task`, `by_project` and
-`by_tag` include finished-early time, while `completed_focus` counts do not.
+and finished early, plus the focus that is running or paused. Reading it never
+advances the timer, it is capped at the interval duration, and a running focus
+is not a completed pomodoro. `task show` prints
+`Worked: 1h 35m, 3 pomodoros (3/4 estimated)`, with seconds such as `45s` below
+one minute, and the estimate part appears only for a task with an estimate. In
+stats JSON, `outcomes` includes `finished_early`. `focus_seconds` and the totals
+in `by_task`, `by_project` and `by_tag` include finished-early time, while
+`completed_focus` counts do not.
 `stats --by estimate --json` reports `worked_seconds` next to `actual`, which
 still counts completed pomodoros only.
 Reopening a completed task keeps its logged time.
+With `auto_advance` on, the next focus or break starts by itself, and an
+automatic focus has no task. Use `timer assign --task-id N` to attach one.
 
 Check configuration, history and statistics with their command group help.
 Request user authorization before replacing a profile, deleting data or
