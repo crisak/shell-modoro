@@ -9,6 +9,32 @@ they are listed under **Changed** or **Removed** and called out in the entry.
 
 ## [Unreleased]
 
+### Fixed
+
+- Worked time includes the focus that is running or paused. `task show`,
+  `task list --json` (`focus_seconds`) and the TUI task list and details no
+  longer stay at the previous total until the interval ends. Reading it does
+  not advance the timer, a focus that has run past its duration counts at most
+  its duration, and a running focus is not a completed Pomodoro. Below one
+  minute the text shows seconds, for example `45s`. The JSON keys are
+  unchanged.
+
+### Changed
+
+- With `auto_advance` on, the TUI says when the next interval started by itself:
+  `Auto-started break (auto-advance is on)` or
+  `Auto-started focus: no task, s to assign`. Settings explains the effect when
+  you toggle **Start next interval automatically**. At narrow widths the long
+  line is shortened and `i` shows the full text. `auto_advance` itself works as
+  before, and an automatic focus still has no task.
+- The TUI uses color from the theme palette. Overdue dates are marked as an
+  alert and dates due today as a warning, and the task details add the words
+  `overdue` and `due today`. A task past its estimate shows `1 over` in the
+  details. Focus, break and paused intervals have their own colors, projects and
+  tags are colored, and the Stats and Settings values are colored, with on and
+  off also shown as `[x] on` and `[ ] off`. Every color has a word or symbol
+  that says the same thing.
+
 ## [0.3.0] - 2026-12-16
 
 ### Added
