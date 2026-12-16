@@ -1,7 +1,9 @@
 //! Application state and event handling. Reads never write; every mutation
 //! goes through the shared catalog or the [`Runtime`] adapter.
 use super::form::{Form, FormEvent, PRIORITIES, Purpose, STATUSES};
-use super::runtime::{Action, Palette, Period, Pref, PrefValue, Runtime, Stats, Status};
+use super::runtime::{
+    Action, FocusGroup, Palette, Period, Pref, PrefValue, Runtime, Stats, Status,
+};
 use crate::catalog::{self, Kind, Named, Task, TaskFilter, TaskInput, TaskUpdate};
 use crossterm::event::{
     Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
@@ -74,6 +76,42 @@ pub struct Notice {
     pub error: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum StatsView {
+    #[default]
+    Overview,
+    Projects,
+    Tags,
+}
+
+impl StatsView {
+    pub const ALL: [Self; 3] = [Self::Overview, Self::Projects, Self::Tags];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Overview => "Overview",
+            Self::Projects => "Projects",
+            Self::Tags => "Tags",
+        }
+    }
+
+    fn next(self) -> Self {
+        match self {
+            Self::Overview => Self::Projects,
+            Self::Projects => Self::Tags,
+            Self::Tags => Self::Overview,
+        }
+    }
+
+    pub fn groups(self, stats: &Stats) -> &[FocusGroup] {
+        match self {
+            Self::Overview => &[],
+            Self::Projects => &stats.by_project,
+            Self::Tags => &stats.by_tag,
+        }
+    }
+}
+
 /// Screen regions from the last draw, used to map mouse clicks.
 #[derive(Default)]
 pub struct Hits {
@@ -81,6 +119,7 @@ pub struct Hits {
     /// Inner list area and the first visible row.
     pub list: Option<(Rect, usize)>,
     pub periods: Vec<(Rect, Period)>,
+    pub stats_views: Vec<(Rect, StatsView)>,
     pub fields: Vec<(Rect, usize)>,
     pub buttons: Vec<(Rect, bool)>,
 }
@@ -97,6 +136,7 @@ pub struct App {
     pub(super) status: Result<Status, String>,
     pub(super) stats: [Result<Stats, String>; 3],
     pub(super) period: Period,
+    pub(super) stats_view: StatsView,
     pub(super) prefs: Result<Vec<Pref>, String>,
     pub(super) edited: Vec<Pref>,
     pub(super) lists: [ListState; 5],
@@ -164,6 +204,7 @@ impl App {
                 Err("loading".into()),
             ],
             period: Period::Day,
+            stats_view: StatsView::default(),
             prefs: Err("loading".into()),
             edited: vec![],
             lists: Default::default(),
@@ -219,6 +260,10 @@ impl App {
     fn refresh_stats(&mut self) {
         for (slot, period) in self.stats.iter_mut().zip(Period::ALL) {
             *slot = self.runtime.stats(period);
+        }
+        if let Some(row) = self.lists[Tab::Stats.index()].selected() {
+            let last = self.len(Tab::Stats).checked_sub(1);
+            self.lists[Tab::Stats.index()].select(last.map(|last| row.min(last)));
         }
     }
 
@@ -303,7 +348,31 @@ impl App {
             Tab::Projects => self.projects.len(),
             Tab::Tags => self.tags.len(),
             Tab::Settings => self.edited.len(),
-            Tab::Stats => 0,
+            Tab::Stats => self
+                .current_stats()
+                .as_ref()
+                .map_or(0, |stats| self.stats_view.groups(stats).len()),
+        }
+    }
+
+    pub(super) fn current_stats(&self) -> &Result<Stats, String> {
+        &self.stats[self.period_index()]
+    }
+
+    fn period_index(&self) -> usize {
+        match self.period {
+            Period::Day => 0,
+            Period::Week => 1,
+            Period::Month => 2,
+        }
+    }
+
+    fn select_stats(&mut self, period: Period, view: StatsView) {
+        if self.period != period || self.stats_view != view {
+            self.period = period;
+            self.stats_view = view;
+            self.lists[Tab::Stats.index()] =
+                ListState::default().with_selected((self.len(Tab::Stats) > 0).then_some(0));
         }
     }
 
@@ -758,13 +827,14 @@ impl App {
     }
 
     fn stats_key(&mut self, key: KeyEvent) {
-        let index = Period::ALL
-            .iter()
-            .position(|p| *p == self.period)
-            .unwrap_or(0);
-        self.period = match key.code {
+        let index = self.period_index();
+        let period = match key.code {
             KeyCode::Esc => {
                 self.tab = Tab::Tasks;
+                return;
+            }
+            KeyCode::Char('b') => {
+                self.select_stats(self.period, self.stats_view.next());
                 return;
             }
             KeyCode::Char('d') => Period::Day,
@@ -774,6 +844,7 @@ impl App {
             KeyCode::Right | KeyCode::Char('l') => Period::ALL[(index + 1).min(2)],
             _ => return,
         };
+        self.select_stats(period, self.stats_view);
     }
 
     fn settings_key(&mut self, key: KeyEvent) {
@@ -984,7 +1055,11 @@ impl App {
             return;
         }
         if let Some(&(_, period)) = self.hits.periods.iter().find(|(r, _)| r.contains(pos)) {
-            self.period = period;
+            self.select_stats(period, self.stats_view);
+            return;
+        }
+        if let Some(&(_, view)) = self.hits.stats_views.iter().find(|(r, _)| r.contains(pos)) {
+            self.select_stats(self.period, view);
             return;
         }
         let Some((area, offset)) = self.hits.list else {

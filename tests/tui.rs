@@ -44,10 +44,30 @@ impl Runtime for Mock {
         self.0.borrow_mut().actions.push(action);
         Ok(())
     }
-    fn stats(&mut self, _: Period) -> RuntimeResult<Stats> {
+    fn stats(&mut self, period: Period) -> RuntimeResult<Stats> {
+        use std::time::Duration;
         Ok(Stats {
             completed_focus: 3,
             completed_breaks: 2,
+            by_project: vec![FocusGroup {
+                name: Some(format!("{} project", period.label())),
+                completed_focus: 2,
+                focus_time: Duration::from_secs(600),
+            }],
+            by_tag: [Some("QA"), None]
+                .into_iter()
+                .chain((0..8).map(|_| Some("Operations")))
+                .map(|name| FocusGroup {
+                    name: name.map(str::to_owned),
+                    completed_focus: 1,
+                    focus_time: Duration::from_secs(300),
+                })
+                .chain([FocusGroup {
+                    name: Some("Last tag".into()),
+                    completed_focus: 1,
+                    focus_time: Duration::from_secs(30),
+                }])
+                .collect(),
             ..Default::default()
         })
     }
@@ -149,6 +169,34 @@ fn click(app: &mut App, (x, y): (u16, u16)) {
         row: y,
         modifiers: KeyModifiers::NONE,
     }));
+}
+
+#[test]
+fn stats_switches_periods_and_scrolls_breakdowns_in_a_small_terminal() {
+    let mut f = fixture();
+    f.app.handle_event(ch('4'));
+    f.app.handle_event(ch('b'));
+    let projects = screen(&mut f.app, 46, 14);
+    assert!(
+        projects.contains("10:00  2 focus  day project"),
+        "{projects}"
+    );
+    f.app.handle_event(ch('w'));
+    assert!(screen(&mut f.app, 46, 14).contains("week project"));
+
+    let current = screen(&mut f.app, 46, 14);
+    let (x, y) = locate(&current, "Projects   Tags");
+    click(&mut f.app, (x + 11, y));
+    let tags = screen(&mut f.app, 46, 14);
+    assert!(
+        tags.contains("Multi-tag focus counts in each tag."),
+        "{tags}"
+    );
+    assert!(tags.contains("05:00  1 focus  No tag"), "{tags}");
+    f.app.handle_event(key(KeyCode::End));
+    assert!(screen(&mut f.app, 46, 14).contains("Last tag"));
+    f.app.handle_event(ch('b'));
+    assert!(screen(&mut f.app, 46, 14).contains("Focus completed: 3"));
 }
 
 #[test]

@@ -1,5 +1,5 @@
 //! Rendering. Drawing performs no I/O; it records click targets in `App::hits`.
-use super::app::{App, Confirm, Hits, Modal, Tab};
+use super::app::{App, Confirm, Hits, Modal, StatsView, Tab};
 use super::form::{Field, Form};
 use super::runtime::{Period, PrefValue, RunState, Stats};
 use crate::timer::Phase;
@@ -450,44 +450,114 @@ fn draw_content(app: &mut App, frame: &mut Frame, area: Rect) {
 }
 
 fn draw_stats(app: &mut App, frame: &mut Frame, area: Rect) {
-    let block = Block::bordered().title("Stats");
-    let inner = block.inner(area);
-    frame.render_widget(block, area);
-    let mut x = inner.x;
-    let mut spans = vec![];
-    for period in Period::ALL {
-        let text = format!(" {} ", period.label());
-        let width = text.chars().count() as u16;
-        let style = if period == app.period {
-            Style::new()
-                .fg(app.palette.accent)
-                .add_modifier(Modifier::REVERSED)
+    let [periods, views, content] = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Length(1),
+        Constraint::Min(0),
+    ])
+    .areas(area);
+    let selected = Style::new()
+        .fg(app.palette.accent)
+        .add_modifier(Modifier::REVERSED);
+    app.hits.periods = draw_stats_options(
+        frame,
+        periods,
+        Period::ALL,
+        app.period,
+        Period::label,
+        selected,
+    );
+    app.hits.stats_views = draw_stats_options(
+        frame,
+        views,
+        StatsView::ALL,
+        app.stats_view,
+        StatsView::label,
+        selected,
+    );
+    let stats = app.current_stats();
+    if app.stats_view == StatsView::Overview || stats.is_err() {
+        let lines = stats_lines(stats, Style::new().fg(app.palette.error));
+        frame.render_widget(
+            Paragraph::new(lines).block(Block::bordered().title("Stats")),
+            content,
+        );
+        return;
+    }
+    let (area, title, unassigned) = if app.stats_view == StatsView::Tags {
+        let [hint, list] =
+            Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).areas(content);
+        frame.render_widget(
+            Line::styled(
+                "Multi-tag focus counts in each tag.",
+                Style::new().fg(app.palette.muted),
+            ),
+            hint,
+        );
+        (list, "Focus by tag", "No tag")
+    } else {
+        (content, "Focus by project", "No project")
+    };
+    let items = stats
+        .as_ref()
+        .into_iter()
+        .flat_map(|stats| app.stats_view.groups(stats))
+        .map(|group| {
+            let name: String = group
+                .name
+                .as_deref()
+                .unwrap_or(unassigned)
+                .chars()
+                .map(|ch| if ch.is_control() { ' ' } else { ch })
+                .collect();
+            let time = if group.focus_time.as_secs() < 3600 {
+                mmss(group.focus_time)
+            } else {
+                hm(group.focus_time)
+            };
+            ListItem::new(format!("{time}  {} focus  {name}", group.completed_focus))
+        })
+        .collect();
+    draw_list(
+        app,
+        frame,
+        area,
+        Tab::Stats,
+        title.into(),
+        items,
+        "No focus recorded for this period.",
+    );
+}
+
+fn draw_stats_options<T: Copy + PartialEq>(
+    frame: &mut Frame,
+    area: Rect,
+    options: [T; 3],
+    current: T,
+    label: impl Fn(T) -> &'static str,
+    selected: Style,
+) -> Vec<(Rect, T)> {
+    let mut x = area.x;
+    let mut spans = Vec::new();
+    let mut hits = Vec::new();
+    for option in options {
+        let text = format!(" {} ", label(option));
+        let width = text.len() as u16;
+        let style = if option == current {
+            selected
         } else {
-            Style::new()
+            Style::default()
         };
         spans.push(Span::styled(text, style));
-        app.hits.periods.push((
-            Rect::new(x, inner.y, width.min(inner.right().saturating_sub(x)), 1),
-            period,
+        hits.push((
+            Rect::new(x, area.y, width.min(area.right().saturating_sub(x)), 1),
+            option,
         ));
         x += width + 1;
         spans.push(Span::raw(" "));
     }
-    let index = Period::ALL
-        .iter()
-        .position(|p| *p == app.period)
-        .unwrap_or(0);
-    let mut lines = vec![Line::from(spans), Line::raw("")];
-    lines.extend(stats_lines(
-        &app.stats[index],
-        Style::new().fg(app.palette.error),
-    ));
-    lines.push(Line::raw(""));
-    lines.push(Line::styled(
-        "d/w/m or left/right changes the period",
-        Style::new().fg(app.palette.muted),
-    ));
-    frame.render_widget(Paragraph::new(lines), inner);
+    frame.render_widget(Line::from(spans), area);
+    hits
 }
 
 fn draw_settings(app: &mut App, frame: &mut Frame, area: Rect) {
@@ -557,7 +627,8 @@ fn draw_footer(app: &App, frame: &mut Frame, area: Rect) {
         }
         (Tab::Tasks, false) => "a add  e edit  s start  p pause  ? help  q quit",
         (Tab::Projects | Tab::Tags, _) => "a add  e rename  d delete  Esc back  ? help  q quit",
-        (Tab::Stats, _) => "d day  w week  m month  Esc back  ? help  q quit",
+        (Tab::Stats, true) => "d day  w week  m month  b breakdown  ↑/↓ scroll  Esc back  ? help",
+        (Tab::Stats, false) => "d/w/m period  b breakdown  ↑/↓ scroll",
         (Tab::Settings, _) => "arrows change  w save  Esc discard  ? help  q quit",
     };
     frame.render_widget(
@@ -714,7 +785,7 @@ fn draw_help(app: &App, frame: &mut Frame, area: Rect) {
         "        s start  n next  p pause  r resume  S skip  c cancel",
         "        E export backup  I import backup",
         "Projects, Tags: a add  e rename  d delete",
-        "Stats: d day  w week  m month",
+        "Stats: d day  w week  m month  b breakdown  ↑/↓ scroll",
         "Settings: left/right or space change  +/- by 5  p palette file  w save",
         "Forms: Tab next field  Ctrl+S save  Esc cancel",
         "Mouse: click selects, double click opens, wheel scrolls",

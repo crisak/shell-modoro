@@ -89,6 +89,15 @@ pub struct Stats {
     pub canceled: u32,
     pub skipped: u32,
     pub focus_time: Duration,
+    pub by_project: Vec<FocusGroup>,
+    pub by_tag: Vec<FocusGroup>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FocusGroup {
+    pub name: Option<String>,
+    pub completed_focus: u32,
+    pub focus_time: Duration,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -10,8 +10,8 @@ use crate::desktop::{
 };
 use crate::session::{self, Clock, HistoryFilter};
 use crate::tui::runtime::{
-    Action, Palette, Period, Pref, PrefValue, RunState, Runtime, RuntimeResult, Stats, Status,
-    TimerView, WorkerView,
+    Action, FocusGroup, Palette, Period, Pref, PrefValue, RunState, Runtime, RuntimeResult, Stats,
+    Status, TimerView, WorkerView,
 };
 use crate::{backup, runtime, service, timer::Phase};
 
@@ -115,12 +115,26 @@ impl Runtime for LiveRuntime {
         .map_err(message)?;
         let count =
             |value: &serde_json::Value| value.as_u64().unwrap_or(0).min(u32::MAX.into()) as u32;
+        let groups = |value: &serde_json::Value| {
+            value
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|row| FocusGroup {
+                    name: row["name"].as_str().map(str::to_owned),
+                    completed_focus: count(&row["completed_focus"]),
+                    focus_time: Duration::from_secs(row["focus_seconds"].as_u64().unwrap_or(0)),
+                })
+                .collect()
+        };
         Ok(Stats {
             completed_focus: count(&data["completed_focus"]),
             completed_breaks: count(&data["completed_breaks"]),
             canceled: count(&data["outcomes"]["canceled"]),
             skipped: count(&data["outcomes"]["skipped"]),
             focus_time: Duration::from_secs(data["focus_seconds"].as_u64().unwrap_or(0)),
+            by_project: groups(&data["by_project"]),
+            by_tag: groups(&data["by_tag"]),
         })
     }
 
