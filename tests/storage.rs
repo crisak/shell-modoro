@@ -208,3 +208,79 @@ fn migration_five_preserves_legacy_completion_without_inventing_time() {
             .is_err()
     );
 }
+
+#[test]
+fn migration_six_upgrades_a_v5_profile_in_place_and_older_binaries_are_locked_out() {
+    let temp = tempdir().unwrap();
+    let db = Connection::open(storage::database_path(temp.path())).unwrap();
+    db.execute_batch("CREATE TABLE projects(id INTEGER PRIMARY KEY AUTOINCREMENT CHECK(id > 0), name TEXT NOT NULL UNIQUE COLLATE BINARY);").unwrap();
+    for sql in [
+        include_str!("../src/migrations/002-catalog.sql"),
+        include_str!("../src/migrations/003-timer.sql"),
+        include_str!("../src/migrations/004-breakdowns.sql"),
+        include_str!("../src/migrations/005-task-estimates.sql"),
+    ] {
+        db.execute_batch(sql).unwrap();
+    }
+    db.execute_batch(
+        "INSERT INTO tasks(title) VALUES('write');
+         INSERT INTO sessions(task_id,task_name,phase,outcome,duration_ms,elapsed_ms,started_at_ms,ended_at_ms,snapshot_task_id)
+           VALUES(1,'write','focus','completed',1500000,1500000,1000,1501000,1);
+         UPDATE timer_state SET status='running',phase='focus',duration_ms=1500000,remaining_ms=900000,
+           cadence=4,task_id=1,task_name='write',snapshot_task_id=1,started_wall_ms=2000,
+           segment_wall_ms=3000,segment_clock_ms=4000,boot_id='boot',accumulated_ms=600000,interruption='continue';
+         PRAGMA user_version=5;",
+    )
+    .unwrap();
+    let timer = |db: &Connection| {
+        db.query_row(
+            "SELECT status,phase,duration_ms,remaining_ms,cadence,task_id,snapshot_task_id,started_wall_ms,segment_wall_ms,segment_clock_ms,boot_id,accumulated_ms FROM timer_state",
+            [],
+            |r| Ok(format!("{:?}", (0..12).map(|i| r.get::<_, rusqlite::types::Value>(i).unwrap()).collect::<Vec<_>>())),
+        )
+        .unwrap()
+    };
+    let before = timer(&db);
+    drop(db);
+
+    // A v5 profile still opens read-only before its first writable open.
+    storage::open_read_only(temp.path()).unwrap();
+
+    let db = storage::open_writable(temp.path()).unwrap();
+    let version: i64 = db
+        .pragma_query_value(None, "user_version", |r| r.get(0))
+        .unwrap();
+    assert_eq!(version, 6);
+    assert_eq!(storage::SCHEMA_VERSION, 6);
+    assert_eq!(timer(&db), before);
+    let sessions: i64 = db
+        .query_row(
+            "SELECT count(*) FROM sessions WHERE outcome='completed'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(sessions, 1);
+    for index in [
+        "sessions_completed_focus_task",
+        "sessions_worked_focus_task",
+    ] {
+        let found: i64 = db
+            .query_row(
+                "SELECT count(*) FROM sqlite_master WHERE type='index' AND name=?1",
+                [index],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(found, 1, "{index}");
+    }
+    drop(db);
+
+    // The v0.2.0 binary accepts schema versions 1..=5 and treats any other
+    // value as unsupported, so a v6 profile is refused rather than misread.
+    let upgraded = storage::schema_version(temp.path()).unwrap();
+    assert!(!(1..=5).contains(&upgraded));
+    // Repeated opens leave the upgraded profile untouched.
+    storage::open_writable(temp.path()).unwrap();
+    assert_eq!(storage::schema_version(temp.path()).unwrap(), 6);
+}

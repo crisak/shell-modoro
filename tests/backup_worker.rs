@@ -159,7 +159,7 @@ fn version_three_read_only_metrics_and_export_do_not_migrate() {
     backup::import(&root.path().join("imported"), &root.path().join("v3.json")).unwrap();
     assert_eq!(storage::schema_version(&profile).unwrap(), 3);
     storage::open_writable(&profile).unwrap();
-    assert_eq!(storage::schema_version(&profile).unwrap(), 5);
+    assert_eq!(storage::schema_version(&profile).unwrap(), 6);
 }
 
 #[test]
