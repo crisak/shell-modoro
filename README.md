@@ -12,18 +12,18 @@ profile is stored locally in SQLite.
 Download the latest release for **x86-64 Linux** from the
 [releases page](https://github.com/crisak/shell-modoro/releases). The binary is
 statically linked with musl and needs no Rust or Git installation. The commands
-below use `curl`, `sha256sum`, and `tar`; replace the example version with the
-release you chose. Inspect the release and its checksum before installing.
+below use `curl`, `sha256sum`, and `tar`. Set the version to the release you
+want to install.
 
 ```sh
 version=v0.1.0
 archive="shell-modoro-$version-x86_64-unknown-linux-musl"
 base="https://github.com/crisak/shell-modoro/releases/download/$version"
-work=$(mktemp -d)
-cd "$work"
-curl -fLO "$base/$archive.tar.gz"
-curl -fLO "$base/SHA256SUMS"
-sha256sum -c SHA256SUMS &&
+work=$(mktemp -d) &&
+  cd "$work" &&
+  curl -fLO "$base/$archive.tar.gz" &&
+  curl -fLO "$base/SHA256SUMS" &&
+  sha256sum -c SHA256SUMS &&
   tar -xzf "$archive.tar.gz" &&
   mkdir -p "$HOME/.local/bin" &&
   install -m 755 "$archive/shell-modoro" "$HOME/.local/bin/shell-modoro" &&
@@ -32,8 +32,8 @@ sha256sum -c SHA256SUMS &&
 
 Add `~/.local/bin` to `PATH` if needed. To upgrade, repeat these steps with the
 new release version; the install command replaces the executable. Keep the
-extracted directory until you have installed the optional skill below, then
-leave and remove the temporary directory with `cd; rm -rf "$work"`.
+extracted directory until you have installed the optional skill below. Then
+return to your home directory with `cd` and remove the temporary directory.
 
 To remove Shell Modoro, stop the worker and remove any integrations you
 installed before deleting the executable:
@@ -65,6 +65,8 @@ you quit the TUI.
 | `s` / `n` | Start focus on the selected task / start the next interval |
 | `p` / `r` | Pause / resume on the Tasks tab |
 | `S` / `c` | Skip / cancel on the Tasks tab |
+| `b` | Cycle between Overview, Projects, and Tags on the Stats tab |
+| `d` / `w` / `m` | Show the day, week, or month on the Stats tab |
 | `?` / `q` | Show help / quit |
 
 You can also run a focus session entirely from the command line.
@@ -75,23 +77,35 @@ shell-modoro task list
 # Replace 1 with the ID printed by task add.
 shell-modoro timer start --task-id 1
 shell-modoro timer status
-shell-modoro stats day
+shell-modoro stats week --by project
+shell-modoro stats week --by tag
 ```
 
 Omit `--task-id` to start focus without a task. By default, focus lasts 25
 minutes, a short break lasts 5 minutes, and every fourth completed focus earns
 a 15-minute break. Start the pending interval with `shell-modoro timer start`,
-or enable automatic advance. A skipped interval queues the next phase. A
+or press `n` in the TUI. When a focus interval is pending, press `s` to start
+it for the selected task. A skipped interval queues the next phase. A
 canceled interval returns the timer to idle. Only completed focus intervals
 count toward the long break.
+
+Each project and tag is recorded when a focus interval starts. If a task has
+multiple tags, its full focus time counts under each tag. Earlier sessions
+without recorded tags appear under **No tag**.
 
 ## Settings and desktop integration
 
 ```sh
 shell-modoro config show
 shell-modoro config set focus_minutes 30
-shell-modoro config set auto_advance true
+shell-modoro config set auto_advance false
 ```
+
+The timer waits for you to start the next interval by default. In Settings,
+turn on **Start next interval automatically** or set `auto_advance` to
+`true` to start the next focus or break automatically. A focus interval
+started automatically has no associated task. In the TUI, select a setting
+to read its description, press `w` to save, or press `Esc` to discard edits.
 
 The default interruption policy counts time while the computer is suspended
 or off. The worker records an expired interval and delivers its alert when it

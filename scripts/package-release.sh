@@ -12,15 +12,20 @@ cargo build --locked --release --target "$target"
 staging=$(mktemp -d)
 trap 'rm -rf "$staging"' EXIT HUP INT TERM
 mkdir -p "$staging/$name/skills/shell-modoro" dist
-cp "target/$target/release/shell-modoro" "$staging/$name/"
-if readelf -l "$staging/$name/shell-modoro" | grep -q INTERP; then
+binary="$staging/$name/shell-modoro"
+cp "${CARGO_TARGET_DIR:-target}/$target/release/shell-modoro" "$binary"
+readelf -l "$binary" > "$staging/program-headers"
+if grep -q INTERP "$staging/program-headers"; then
     echo "Release binary requires a dynamic interpreter" >&2
     exit 1
 fi
 cp LICENSE "$staging/$name/"
 cp skills/shell-modoro/SKILL.md "$staging/$name/skills/shell-modoro/"
-[ "$("$staging/$name/shell-modoro" --version)" = "shell-modoro $version" ]
-"$staging/$name/shell-modoro" --help > /dev/null
-"$staging/$name/shell-modoro" --data-dir "$staging/profile" task list --json > /dev/null
-tar --sort=name --mtime="@$(git log -1 --format=%ct)" --owner=0 --group=0 --numeric-owner -C "$staging" -cf - "$name" | gzip -n > "dist/$name.tar.gz"
+[ "$("$binary" --version)" = "shell-modoro $version" ]
+"$binary" --help > /dev/null
+"$binary" --data-dir "$staging/profile" task add "Packaging smoke test" > /dev/null
+"$binary" --data-dir "$staging/profile" task list --json > "$staging/tasks.json"
+grep -q 'Packaging smoke test' "$staging/tasks.json"
+tar --sort=name --mtime="@$(git log -1 --format=%ct)" --owner=0 --group=0 --numeric-owner -C "$staging" -cf "$staging/archive.tar" "$name"
+gzip -n -c "$staging/archive.tar" > "dist/$name.tar.gz"
 (cd dist && sha256sum "$name.tar.gz" > SHA256SUMS)

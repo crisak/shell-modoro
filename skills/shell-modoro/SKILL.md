@@ -34,10 +34,13 @@ shell-modoro timer start --task-id 1 --json
 shell-modoro timer pause --json
 shell-modoro timer resume --json
 shell-modoro stats day --json
+shell-modoro stats week --by tag --json
 shell-modoro config set focus_minutes 30 --json
 ```
 
 The duration change applies to the next interval.
+Metrics JSON includes both `by_project` and `by_tag`. A focus interval with
+multiple tags contributes its full focus time to each of them.
 When a state conflict occurs, get the latest state and decide from that
 response. Cancel stops the current interval. Skip marks it omitted and
 proposes the next phase. Neither action counts as a completed focus.
