@@ -477,6 +477,9 @@ fn active_task_is_marked_and_named_when_filter_hides_it() {
     assert!(s.contains("#2 Hidden task"), "{s}");
     // Compact layout keeps the name in the strip.
     assert!(screen(&mut f.app, 70, 14).contains("Hidden task"));
+    f.shared.borrow_mut().timer.as_mut().unwrap().task_id = None;
+    f.app.refresh();
+    assert!(screen(&mut f.app, 70, 14).contains("Hidden task"));
 }
 
 #[test]
@@ -508,6 +511,9 @@ fn settings_show_help_and_dirty_feedback() {
     f.app.handle_event(key(KeyCode::Esc));
     let s = screen(&mut f.app, 100, 24);
     assert!(s.contains("discarded") && !s.contains("1 unsaved"), "{s}");
+    f.app.handle_event(ch('i'));
+    assert!(screen(&mut f.app, 40, 10).contains("Start at login."));
+    f.app.handle_event(key(KeyCode::Esc));
     // The global help shortcut still works from Settings.
     f.app.handle_event(ch('?'));
     assert!(screen(&mut f.app, 100, 24).contains("Help (any key closes)"));

@@ -90,6 +90,20 @@ pub fn draw(app: &mut App, frame: &mut Frame) {
         app.hits.fields = hits.fields;
     } else if matches!(app.modal, Some(Modal::Help)) {
         draw_help(app, frame, area);
+    } else if let Some(Modal::PreferenceHelp { label, description }) = &app.modal {
+        let popup = centered(area, 68, 8);
+        frame.render_widget(Clear, popup);
+        frame.render_widget(
+            Paragraph::new(description.as_str())
+                .style(Style::new().fg(app.palette.text))
+                .wrap(Wrap { trim: true })
+                .block(
+                    Block::bordered()
+                        .title(label.as_str())
+                        .title_bottom("Any key closes"),
+                ),
+            popup,
+        );
     }
     if let Some(confirm) = &app.confirm {
         app.hits.buttons = draw_confirm(confirm, frame, area, app.palette.accent);
@@ -119,15 +133,17 @@ fn draw_tabs(app: &mut App, frame: &mut Frame, area: Rect) {
     frame.render_widget(Line::from(spans), area);
 }
 
-fn task_title(app: &App, id: i64, name: Option<&str>) -> String {
-    name.map(str::to_owned)
-        .or_else(|| {
-            app.tasks
-                .iter()
-                .find(|t| t.id == id)
-                .map(|t| t.title.clone())
-        })
-        .map_or_else(|| format!("#{id}"), |title| format!("#{id} {title}"))
+fn task_title(app: &App, t: &TimerView) -> Option<String> {
+    let Some(id) = t.task_id else {
+        return t.task_name.clone();
+    };
+    let name = t.task_name.as_deref().or_else(|| {
+        app.tasks
+            .iter()
+            .find(|t| t.id == id)
+            .map(|t| t.title.as_str())
+    });
+    Some(name.map_or_else(|| format!("#{id}"), |title| format!("#{id} {title}")))
 }
 
 /// The focus or break interval that is running or paused, if any.
@@ -244,8 +260,10 @@ fn timer_lines(app: &App) -> Vec<Line<'static>> {
             lines
         }
     };
-    if let (Some(id), RunState::Running | RunState::Paused) = (t.task_id, t.state) {
-        lines.push(Line::from(task_title(app, id, t.task_name.as_deref())));
+    if matches!(t.state, RunState::Running | RunState::Paused)
+        && let Some(title) = task_title(app, t)
+    {
+        lines.push(Line::from(title));
     }
     lines
 }
@@ -350,11 +368,7 @@ fn draw_strip(app: &App, frame: &mut Frame, area: Rect) {
                 } else {
                     ""
                 },
-                s.timer.task_id.map_or(String::new(), |id| task_title(
-                    app,
-                    id,
-                    s.timer.task_name.as_deref()
-                )),
+                task_title(app, &s.timer).unwrap_or_default(),
             ),
             (RunState::Waiting, Some(Phase::Focus)) => "Next: Focus (s task, n none)".into(),
             (RunState::Waiting, Some(p)) => format!("Next: {} (n)", phase_name(p)),
@@ -771,10 +785,8 @@ fn draw_footer(app: &App, frame: &mut Frame, area: Rect) {
         (Tab::Projects | Tab::Tags, _) => "a add  e rename  d delete  Esc back  ? help  q quit",
         (Tab::Stats, true) => "d day  w week  m month  b breakdown  ↑/↓ scroll  Esc back  ? help",
         (Tab::Stats, false) => "d/w/m period  b breakdown  ↑/↓ scroll",
-        (Tab::Settings, _) if app.prefs_dirty() => {
-            "arrows change  w save  Esc discard  ? help  q quit"
-        }
-        (Tab::Settings, _) => "arrows change  w save  Esc back  ? help  q quit",
+        (Tab::Settings, _) if app.prefs_dirty() => "i details  ←/→ change  w save  Esc discard",
+        (Tab::Settings, _) => "i details  ←/→ change  w save  Esc back",
     };
     frame.render_widget(
         Paragraph::new(vec![
@@ -931,7 +943,7 @@ fn draw_help(app: &App, frame: &mut Frame, area: Rect) {
         "        E export backup  I import backup",
         "Projects, Tags: a add  e rename  d delete",
         "Stats: d day  w week  m month  b breakdown  ↑/↓ scroll",
-        "Settings: left/right or space change  +/- by 5  p palette file  w save",
+        "Settings: i details  left/right change  +/- by 5  p palette file  w save",
         "Forms: Tab next field  Ctrl+S save  Esc cancel",
         "Mouse: click selects, double click opens, wheel scrolls",
         "Ctrl+C or q quits; the timer keeps running.",

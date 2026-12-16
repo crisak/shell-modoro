@@ -105,7 +105,8 @@ The timer waits for you to start the next interval by default. In Settings,
 turn on **Start next interval automatically** or set `auto_advance` to
 `true` to start the next focus or break automatically. A focus interval
 started automatically has no associated task. In the TUI, select a setting
-to read its description, press `w` to save, or press `Esc` to discard edits.
+to read its description or press `i` for a pop-up. Press `w` to save or
+`Esc` to discard edits.
 
 The default interruption policy counts time while the computer is suspended
 or off. The worker records an expired interval and delivers its alert when it

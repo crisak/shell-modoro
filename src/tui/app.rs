@@ -54,6 +54,7 @@ impl Tab {
 pub enum Modal {
     Form(Box<Form>),
     Help,
+    PreferenceHelp { label: String, description: String },
 }
 
 pub enum ConfirmAction {
@@ -856,6 +857,17 @@ impl App {
             }
             KeyCode::Esc => self.tab = Tab::Tasks,
             KeyCode::Char('w') => self.save_prefs(),
+            KeyCode::Char('i') => {
+                if let Some(pref) = self.lists[Tab::Settings.index()]
+                    .selected()
+                    .and_then(|index| self.edited.get(index))
+                {
+                    self.modal = Some(Modal::PreferenceHelp {
+                        label: pref.label.clone(),
+                        description: pref.help.clone(),
+                    });
+                }
+            }
             KeyCode::Char('p') => self.open(Form::prompt(
                 Purpose::ThemeFile,
                 "Theme palette file",
@@ -1038,7 +1050,7 @@ impl App {
             return;
         }
         match &mut self.modal {
-            Some(Modal::Help) => self.modal = None,
+            Some(Modal::Help | Modal::PreferenceHelp { .. }) => self.modal = None,
             Some(Modal::Form(form)) => {
                 if let Some(&(_, index)) = self.hits.fields.iter().find(|(r, _)| r.contains(pos)) {
                     form.focus = index;
