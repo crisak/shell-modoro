@@ -32,6 +32,14 @@ enum Command {
     Project(cli::catalog::ProjectArgs),
     /// Create and manage task tags.
     Tag(cli::catalog::TagArgs),
+    /// Control the focus timer.
+    Timer(cli::timer::TimerArgs),
+    /// View or change preferences.
+    Config(cli::timer::ConfigArgs),
+    /// Show focus and break totals.
+    Stats(cli::timer::StatsArgs),
+    /// Inspect past intervals.
+    History(cli::timer::HistoryArgs),
 }
 
 fn main() -> ExitCode {
@@ -70,6 +78,10 @@ fn main() -> ExitCode {
         Command::Task(args) => cli::catalog::task(&path, args),
         Command::Project(args) => cli::catalog::project(&path, args),
         Command::Tag(args) => cli::catalog::tag(&path, args),
+        Command::Timer(args) => cli::timer::timer(&path, args),
+        Command::Config(args) => cli::timer::config(&path, args),
+        Command::Stats(args) => cli::timer::stats(&path, args),
+        Command::History(args) => cli::timer::history(&path, args),
     };
     cli::print(cli.json, result)
 }

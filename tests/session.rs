@@ -1,0 +1,267 @@
+use shell_modoro::{
+    session::{self, Clock, HistoryFilter},
+    storage,
+};
+use std::{
+    sync::{Arc, Barrier},
+    thread,
+};
+fn clock(wall: i64, boot: i64, mono: i64, id: &str) -> Clock {
+    Clock {
+        wall_ms: wall,
+        boot_ms: boot,
+        monotonic_ms: mono,
+        boot_id: id.into(),
+    }
+}
+#[test]
+fn reads_do_not_initialize_or_complete() {
+    let dir = tempfile::tempdir().unwrap();
+    let t = clock(1_000_000, 1000, 1000, "a");
+    assert_eq!(session::status(dir.path(), &t).unwrap()["status"], "idle");
+    assert!(!storage::database_path(dir.path()).exists());
+    session::set_preference(dir.path(), "focus_minutes", Some("1")).unwrap();
+    session::command(dir.path(), "start", None, &t).unwrap();
+    let later = clock(1_070_000, 71_000, 71_000, "a");
+    assert_eq!(
+        session::status(dir.path(), &later).unwrap()["remaining_seconds"],
+        0
+    );
+    assert!(
+        session::history(dir.path(), &HistoryFilter::default(), None)
+            .unwrap()
+            .is_empty()
+    );
+    let events = session::tick(dir.path(), &later).unwrap();
+    assert_eq!(events.len(), 2);
+    let h = session::history(dir.path(), &HistoryFilter::default(), None).unwrap();
+    assert_eq!(h.len(), 1);
+    assert_eq!(h[0]["ended_at_ms"], 1_060_000);
+    assert_eq!(
+        session::status(dir.path(), &later).unwrap()["status"],
+        "waiting"
+    );
+}
+#[test]
+fn snapshots_and_recovery_complete_once_under_race() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path().to_owned();
+    let start = clock(1_000_000, 1_000, 1_000, "a");
+    session::set_preference(&p, "focus_minutes", Some("1")).unwrap();
+    session::set_preference(&p, "auto_advance", Some("true")).unwrap();
+    session::command(&p, "start", None, &start).unwrap();
+    session::set_preference(&p, "focus_minutes", Some("2")).unwrap();
+    let barrier = Arc::new(Barrier::new(3));
+    let mut threads = vec![];
+    for _ in 0..2 {
+        let p = p.clone();
+        let b = barrier.clone();
+        threads.push(thread::spawn(move || {
+            b.wait();
+            session::tick(&p, &clock(1_600_000, 601_000, 601_000, "a")).unwrap()
+        }));
+    }
+    barrier.wait();
+    for t in threads {
+        t.join().unwrap();
+    }
+    let h = session::history(&p, &HistoryFilter::default(), None).unwrap();
+    assert_eq!(h.len(), 1);
+    assert_eq!(h[0]["duration_seconds"], 60);
+    let s = session::status(&p, &clock(1_600_000, 601_000, 601_000, "a")).unwrap();
+    assert_eq!(s["phase"], "short_break");
+    assert_eq!(s["remaining_seconds"], 300);
+}
+#[test]
+fn interruption_policy_handles_suspend_restart_and_reboot() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path();
+    let start = clock(1_000_000, 1000, 1000, "a");
+    session::set_preference(p, "focus_minutes", Some("1")).unwrap();
+    session::set_preference(p, "interruption", Some("pause")).unwrap();
+    session::command(p, "start", None, &start).unwrap();
+    let suspend = clock(1_040_000, 41_000, 11_000, "a");
+    assert_eq!(
+        session::status(p, &suspend).unwrap()["remaining_seconds"],
+        50
+    );
+    let checkpoint = clock(1_045_000, 46_000, 16_000, "a");
+    session::tick(p, &checkpoint).unwrap();
+    let reboot = clock(1_100_000, 500, 500, "b");
+    assert_eq!(session::status(p, &reboot).unwrap()["status"], "paused");
+    session::tick(p, &reboot).unwrap();
+    assert_eq!(
+        session::status(p, &clock(1_105_000, 5500, 5500, "b")).unwrap()["status"],
+        "paused"
+    );
+    assert_eq!(
+        session::status(p, &reboot).unwrap()["remaining_seconds"],
+        45
+    );
+    session::command(p, "resume", None, &clock(1_200_000, 100500, 100500, "b")).unwrap();
+    assert_eq!(
+        session::status(p, &clock(1_200_001, 100501, 100501, "b")).unwrap()["remaining_seconds"],
+        45
+    );
+}
+#[test]
+fn eligibility_history_deletion_and_notification_settlement() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path();
+    let db = storage::open_writable(p).unwrap();
+    db.execute("INSERT INTO projects(name) VALUES('work')", [])
+        .unwrap();
+    db.execute("INSERT INTO tasks(title,project_id,status) VALUES('one',1,'pending'),('done',1,'completed')",[]).unwrap();
+    drop(db);
+    let t = clock(1_000_000, 1000, 1000, "a");
+    assert!(session::command(p, "start", Some(2), &t).is_err());
+    assert!(session::command(p, "start", Some(999), &t).is_err());
+    session::set_preference(p, "focus_minutes", Some("1")).unwrap();
+    session::command(p, "start", Some(1), &t).unwrap();
+    let now = clock(1_060_000, 61000, 61000, "a");
+    let events = session::tick(p, &now).unwrap();
+    session::settle_notification(p, events[0].id, true, None).unwrap();
+    session::settle_notification(p, events[1].id, false, Some("failure")).unwrap();
+    let pending = session::tick(p, &now).unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].attempts, 1);
+    let db = storage::open_writable(p).unwrap();
+    db.execute("DELETE FROM tasks", []).unwrap();
+    db.execute("DELETE FROM projects", []).unwrap();
+    drop(db);
+    let h = session::history(p, &HistoryFilter::default(), None).unwrap();
+    assert!(h[0]["task_id"].is_null());
+    assert_eq!(h[0]["task_name"], "one");
+    assert_eq!(h[0]["project_name"], "work");
+}
+#[test]
+fn metrics_split_local_midnight_and_filter_outcomes() {
+    use chrono::{Local, TimeZone};
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path();
+    let midnight = Local
+        .with_ymd_and_hms(2026, 2, 4, 0, 0, 0)
+        .single()
+        .unwrap()
+        .timestamp_millis();
+    let start = clock(midnight - 30_000, 1_000, 1_000, "a");
+    let end = clock(midnight + 30_000, 61_000, 61_000, "a");
+    session::set_preference(p, "focus_minutes", Some("1")).unwrap();
+    session::command(p, "start", None, &start).unwrap();
+    session::tick(p, &end).unwrap();
+    let prev = chrono::NaiveDate::from_ymd_opt(2026, 2, 3).unwrap();
+    let next = chrono::NaiveDate::from_ymd_opt(2026, 2, 4).unwrap();
+    let a = session::metrics(p, "day", prev, &HistoryFilter::default()).unwrap();
+    let b = session::metrics(p, "day", next, &HistoryFilter::default()).unwrap();
+    assert_eq!(a["focus_seconds"], 30);
+    assert_eq!(a["completed_focus"], 0);
+    assert_eq!(b["focus_seconds"], 30);
+    assert_eq!(b["completed_focus"], 1);
+    let week = session::metrics(p, "week", next, &HistoryFilter::default()).unwrap();
+    assert_eq!(week["start_date"], "2026-02-02");
+    assert_eq!(week["focus_seconds"], 60);
+    let month = session::metrics(p, "month", next, &HistoryFilter::default()).unwrap();
+    assert_eq!(month["focus_seconds"], 60);
+    let excluded = HistoryFilter {
+        outcome: Some("skipped".into()),
+        ..Default::default()
+    };
+    assert_eq!(
+        session::metrics(p, "month", next, &excluded).unwrap()["focus_seconds"],
+        0
+    );
+}
+#[test]
+fn overdue_command_commits_recovery_and_new_boot_reanchors() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path();
+    let a = clock(1_000_000, 10_000, 10_000, "a");
+    session::set_preference(p, "focus_minutes", Some("1")).unwrap();
+    session::command(p, "start", None, &a).unwrap();
+    let b = clock(990_000, 1_000, 1_000, "b");
+    session::tick(p, &b).unwrap();
+    assert_eq!(
+        session::status(p, &clock(991_000, 2_000, 2_000, "b")).unwrap()["remaining_seconds"],
+        59
+    );
+    let later = clock(1_060_000, 71_000, 71_000, "b");
+    assert!(
+        session::command(p, "pause", None, &later)
+            .unwrap_err()
+            .to_string()
+            .contains("timer_conflict")
+    );
+    assert_eq!(session::status(p, &later).unwrap()["status"], "waiting");
+    assert_eq!(
+        session::history(p, &HistoryFilter::default(), None)
+            .unwrap()
+            .len(),
+        1
+    );
+}
+#[test]
+fn migration_preserves_existing_projects_and_rejects_future_versions() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = storage::database_path(dir.path());
+    let db = rusqlite::Connection::open(&path).unwrap();
+    db.execute_batch("CREATE TABLE projects(id INTEGER PRIMARY KEY AUTOINCREMENT CHECK(id>0),name TEXT NOT NULL UNIQUE COLLATE BINARY); INSERT INTO projects(name) VALUES('existing'); PRAGMA user_version=1;").unwrap();
+    drop(db);
+    let db = storage::open_writable(dir.path()).unwrap();
+    let name: String = db
+        .query_row("SELECT name FROM projects WHERE id=1", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(name, "existing");
+    let v: i64 = db
+        .pragma_query_value(None, "user_version", |r| r.get(0))
+        .unwrap();
+    assert_eq!(v, 3);
+    db.pragma_update(None, "user_version", 4).unwrap();
+    drop(db);
+    assert!(matches!(
+        storage::open_writable(dir.path()),
+        Err(storage::StorageError::UnsupportedSchema(4))
+    ));
+    let db = rusqlite::Connection::open(path).unwrap();
+    let v: i64 = db
+        .pragma_query_value(None, "user_version", |r| r.get(0))
+        .unwrap();
+    assert_eq!(v, 4);
+}
+#[test]
+fn concurrent_starts_allow_exactly_one_active_interval() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path().to_owned();
+    storage::open_writable(&p).unwrap();
+    let barrier = Arc::new(Barrier::new(3));
+    let mut workers = Vec::new();
+    for _ in 0..2 {
+        let p = p.clone();
+        let barrier = barrier.clone();
+        workers.push(thread::spawn(move || {
+            barrier.wait();
+            session::command(&p, "start", None, &clock(1_000_000, 1000, 1000, "a")).is_ok()
+        }));
+    }
+    barrier.wait();
+    let succeeded = workers
+        .into_iter()
+        .map(|t| t.join().unwrap())
+        .filter(|ok| *ok)
+        .count();
+    assert_eq!(succeeded, 1);
+    assert_eq!(
+        session::status(&p, &clock(1_000_000, 1000, 1000, "a")).unwrap()["status"],
+        "running"
+    );
+}
+
+#[test]
+fn backwards_wall_clock_never_ends_session_before_start() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path();
+    let start = clock(1_000_000, 1000, 1000, "a");
+    session::command(p, "start", None, &start).unwrap();
+    session::command(p, "cancel", None, &clock(900_000, 2000, 2000, "a")).unwrap();
+    let h = session::history(p, &HistoryFilter::default(), None).unwrap();
+    assert!(h[0]["ended_at_ms"].as_i64().unwrap() >= h[0]["started_at_ms"].as_i64().unwrap());
+}

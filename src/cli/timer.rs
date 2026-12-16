@@ -1,0 +1,179 @@
+use super::{CliError, CliResult, Output};
+use clap::{Args, Subcommand};
+use serde_json::json;
+use shell_modoro::session::{self, Clock, HistoryFilter};
+use std::path::Path;
+#[derive(Debug, Args)]
+pub struct TimerArgs {
+    #[command(subcommand)]
+    pub command: TimerCommand,
+}
+#[derive(Debug, Subcommand)]
+pub enum TimerCommand {
+    Start {
+        #[arg(long)]
+        task_id: Option<i64>,
+    },
+    Status,
+    Pause,
+    Resume,
+    Cancel,
+    Skip,
+}
+#[derive(Debug, Args)]
+pub struct ConfigArgs {
+    #[command(subcommand)]
+    pub command: ConfigCommand,
+}
+#[derive(Debug, Subcommand)]
+pub enum ConfigCommand {
+    Show,
+    Get { key: String },
+    Set { key: String, value: String },
+    Reset { key: Option<String> },
+}
+#[derive(Debug, Args)]
+pub struct StatsArgs {
+    #[command(subcommand)]
+    pub command: StatsCommand,
+}
+#[derive(Debug, Args)]
+pub struct FilterArgs {
+    #[arg(long)]
+    pub task_id: Option<i64>,
+    #[arg(long)]
+    pub project_id: Option<i64>,
+    #[arg(long)]
+    pub phase: Option<String>,
+    #[arg(long)]
+    pub outcome: Option<String>,
+}
+impl From<FilterArgs> for HistoryFilter {
+    fn from(f: FilterArgs) -> Self {
+        Self {
+            task_id: f.task_id,
+            project_id: f.project_id,
+            phase: f.phase,
+            outcome: f.outcome,
+        }
+    }
+}
+#[derive(Debug, Args)]
+pub struct PeriodArgs {
+    #[arg(long)]
+    pub date: Option<String>,
+    #[command(flatten)]
+    pub filter: FilterArgs,
+}
+#[derive(Debug, Subcommand)]
+pub enum StatsCommand {
+    Day(PeriodArgs),
+    Week(PeriodArgs),
+    Month(PeriodArgs),
+}
+#[derive(Debug, Args)]
+pub struct HistoryArgs {
+    #[command(subcommand)]
+    pub command: HistoryCommand,
+}
+#[derive(Debug, Subcommand)]
+pub enum HistoryCommand {
+    List(FilterArgs),
+    Show { id: i64 },
+}
+fn err(e: session::Error) -> CliError {
+    let message = e.to_string();
+    if let Some(rest) = message.strip_prefix("timer_conflict: ") {
+        CliError::new("timer_conflict", rest)
+    } else if message.starts_with("invalid ") || message.starts_with("unknown preference") {
+        CliError::new("invalid_value", message)
+    } else {
+        CliError::new("timer_error", message)
+    }
+}
+fn output(data: serde_json::Value) -> Output {
+    fn text(value: &serde_json::Value) -> String {
+        match value {
+            serde_json::Value::Object(fields) => fields
+                .iter()
+                .map(|(k, v)| format!("{}: {}", k.replace('_', " "), text(v)))
+                .collect::<Vec<_>>()
+                .join("\n"),
+            serde_json::Value::Array(items) if items.is_empty() => "No results.".into(),
+            serde_json::Value::Array(items) => {
+                items.iter().map(text).collect::<Vec<_>>().join("\n\n")
+            }
+            serde_json::Value::String(s) => s.clone(),
+            serde_json::Value::Null => "—".into(),
+            other => other.to_string(),
+        }
+    }
+    let rendered = text(&data);
+    Output::new(data, rendered)
+}
+pub fn timer(path: &Path, args: TimerArgs) -> CliResult {
+    let now = Clock::system().map_err(err)?;
+    let result = match args.command {
+        TimerCommand::Status => session::status(path, &now),
+        TimerCommand::Start { task_id } => session::command(path, "start", task_id, &now),
+        TimerCommand::Pause => session::command(path, "pause", None, &now),
+        TimerCommand::Resume => session::command(path, "resume", None, &now),
+        TimerCommand::Cancel => session::command(path, "cancel", None, &now),
+        TimerCommand::Skip => session::command(path, "skip", None, &now),
+    };
+    result.map(output).map_err(err)
+}
+pub fn config(path: &Path, args: ConfigArgs) -> CliResult {
+    match args.command {
+        ConfigCommand::Show => Ok(output(json!(session::preferences(path).map_err(err)?))),
+        ConfigCommand::Get { key } => {
+            let p = session::preferences(path).map_err(err)?;
+            let value = p.get(&key).ok_or_else(|| {
+                CliError::new("invalid_preference", format!("unknown preference: {key}"))
+            })?;
+            Ok(output(json!({"key":key,"value":value})))
+        }
+        ConfigCommand::Set { key, value } => {
+            session::set_preference(path, &key, Some(&value)).map_err(err)?;
+            Ok(output(json!({"key":key,"value":value})))
+        }
+        ConfigCommand::Reset { key } => {
+            if let Some(k) = key {
+                session::set_preference(path, &k, None).map_err(err)?;
+            } else {
+                session::reset_preferences(path).map_err(err)?;
+            }
+            Ok(output(json!(session::preferences(path).map_err(err)?)))
+        }
+    }
+}
+pub fn stats(path: &Path, args: StatsArgs) -> CliResult {
+    let (period, a) = match args.command {
+        StatsCommand::Day(a) => ("day", a),
+        StatsCommand::Week(a) => ("week", a),
+        StatsCommand::Month(a) => ("month", a),
+    };
+    let date = match a.date {
+        Some(d) => chrono::NaiveDate::parse_from_str(&d, "%Y-%m-%d")
+            .map_err(|e| CliError::new("invalid_date", e.to_string()))?,
+        None => chrono::Local::now().date_naive(),
+    };
+    session::metrics(path, period, date, &a.filter.into())
+        .map(output)
+        .map_err(err)
+}
+pub fn history(path: &Path, args: HistoryArgs) -> CliResult {
+    let (filter, id) = match args.command {
+        HistoryCommand::List(f) => (f.into(), None),
+        HistoryCommand::Show { id } => (HistoryFilter::default(), Some(id)),
+    };
+    let rows = session::history(path, &filter, id).map_err(err)?;
+    if id.is_some() {
+        rows.into_iter()
+            .next()
+            .map(output)
+            .ok_or_else(|| CliError::new("not_found", "session not found"))
+    } else {
+        Ok(output(json!(rows)))
+    }
+}

@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use rusqlite::{Connection, OpenFlags, TransactionBehavior};
 
-pub const SCHEMA_VERSION: i64 = 2;
+pub const SCHEMA_VERSION: i64 = 3;
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub fn database_path(data_dir: &Path) -> PathBuf {
@@ -101,7 +101,10 @@ pub fn open_writable(data_dir: &Path) -> Result<Connection, StorageError> {
         }
         if version < 2 {
             transaction.execute_batch(include_str!("migrations/002-catalog.sql"))?;
-            transaction.pragma_update(None, "user_version", 2)?;
+        }
+        if version < 3 {
+            transaction.execute_batch(include_str!("migrations/003-timer.sql"))?;
+            transaction.pragma_update(None, "user_version", 3)?;
         }
         transaction.commit()?;
     }

@@ -14,7 +14,7 @@ fn migration_and_catalog_lifecycle() {
     assert_eq!(
         db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
             .unwrap(),
-        2
+        storage::SCHEMA_VERSION
     );
     drop(db);
     let project = catalog::list_named(dir.path(), Kind::Project)
@@ -118,14 +118,23 @@ fn empty_reads_validation_and_active_timer() {
     )
     .unwrap();
     let db = storage::open_writable(&path).unwrap();
-    db.execute_batch(&format!("CREATE TABLE timer_state(task_id INTEGER, status TEXT); INSERT INTO timer_state VALUES({},'paused'); CREATE TABLE sessions(task_id INTEGER REFERENCES tasks(id) ON DELETE SET NULL, outcome TEXT, phase TEXT); INSERT INTO sessions VALUES({},'completed','focus');",task.id,task.id)).unwrap();
+    db.execute(
+        "UPDATE timer_state SET task_id=?1, status='paused' WHERE singleton=1",
+        [task.id],
+    )
+    .unwrap();
+    db.execute("INSERT INTO sessions(task_id,phase,outcome,duration_ms,elapsed_ms,started_at_ms,ended_at_ms) VALUES(?1,'focus','completed',60000,60000,0,60000)", [task.id]).unwrap();
     drop(db);
     assert!(matches!(
         catalog::delete_task(&path, task.id, true),
         Err(catalog::Error::ActiveFocus)
     ));
     let db = storage::open_writable(&path).unwrap();
-    db.execute("DELETE FROM timer_state", []).unwrap();
+    db.execute(
+        "UPDATE timer_state SET task_id=NULL,status='idle' WHERE singleton=1",
+        [],
+    )
+    .unwrap();
     drop(db);
     catalog::delete_task(&path, task.id, true).unwrap();
     let db = storage::open_read_only(&path).unwrap();
