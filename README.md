@@ -91,10 +91,11 @@ you quit the TUI.
 | `Tab` / `Shift+Tab` | Switch between Tasks, Projects, Tags, Stats, and Settings |
 | `Enter` | Open the selected item |
 | `Space` | Complete or reopen the selected task |
-| `s` / `n` | Start or attach the selected task / start the next interval |
-| `A` | Remove the task from an active focus |
+| `s` / `n` | Start the selected task, or move the rest of an active focus to it / start the next interval |
+| `A` | Remove the task from the whole active focus |
 | `p` / `r` | Pause / resume on the Tasks tab |
-| `S` / `c` | Skip / cancel on the Tasks tab |
+| `v` | Finish the focus early and keep its time on the Tasks tab |
+| `S` / `c` | Skip / cancel on the Tasks tab. Neither keeps the time worked |
 | `b` | Cycle between Overview, Projects, Tags, and Estimates on the Stats tab |
 | `d` / `w` / `m` | Show the day, week, or month on the Stats tab |
 | `?` / `q` | Show help for the current tab / quit |
@@ -124,20 +125,83 @@ it for the selected task. A skipped interval queues the next phase. A
 canceled interval returns the timer to idle. Only completed focus intervals
 count toward the long break.
 
-To attach a task to a running or paused focus, select it in the TUI and press
-`s`, or run `shell-modoro timer assign --task-id 1`. Press `A` or run
-`shell-modoro timer assign --clear` to remove the association. The whole
-interval is credited to its final task. Reopen a completed task before
-assigning it to focus.
+Starting a timer while another interval is active fails with a message that
+says what to do: switch, finish or cancel a running or paused focus (resume
+it if it is paused), or skip or cancel a break.
+
+### Finish a focus early
+
+When you stop before the interval ends, keep the time you worked. Press `v` on
+the Tasks tab, or run `shell-modoro timer finish`, to end a running or paused
+focus with its real elapsed time. The time is kept for the task and counts as
+worked time in task totals and statistics. It is not a completed Pomodoro, so
+it does not change the Pomodoro count, the progress against an estimate or the
+long break cadence. The timer then waits on the next break. If no time has
+elapsed, finishing fails and points to `timer cancel`.
+
+Cancel and skip do not count the time worked in statistics. The TUI asks you
+to confirm both, says how much time would not count and points to `v`.
+Skipping a focus that has worked time also asks for confirmation.
+
+### Switch the rest of a focus to another task
+
+If you started a focus on the wrong task partway through, or the work moved to
+another task, move the rest of the focus. In the TUI, press `s` on another
+pending task while a focus is running or paused. From the command line, run
+`shell-modoro timer switch --task-id 2`. The time already worked stays with
+the previous task as finished-early time, and the same clock continues for the
+new task. A paused focus stays paused. If no time has elapsed, switching
+behaves like `timer assign`. When the continuation runs out, it counts as one
+completed Pomodoro for the new task.
+
+To correct a wrong selection instead, attach a task to a running or paused
+focus with `shell-modoro timer assign --task-id 1`, or press `A` or run
+`shell-modoro timer assign --clear` to remove the association. Assign
+re-attributes the whole interval, including the time already worked, to its
+final task. Use it to fix a mistake, and use switch to split the time between
+tasks. Reopen a completed task before assigning it to focus or switching to it.
+
+Completing the active task keeps its focus running. The timer panel then shows
+`Task #N completed · s: move the rest to another task · v: finish early`.
+
+### Worked time
+
+`shell-modoro task show 1` prints a line such as
+`Worked: 1h 35m, 3 pomodoros (3/4 estimated)`. The estimate part appears only
+for a task with an estimate. `task show --json` and `task list --json` include
+a `focus_seconds` field with the logged focus time, completed and finished
+early. The TUI task details show the same time, the task list shows it on
+terminals that are at least 64 columns wide, and reopening a task in the TUI
+reports how much time is already logged. The interval that is running is not
+included until it ends.
 
 Each project and tag is recorded when a focus interval starts. If a task has
 multiple tags, its full focus time counts under each tag. Earlier sessions
 without recorded tags appear under **No tag**.
 
+Statistics report finished-early intervals as their own outcome,
+`finished_early`. Focus time and the totals by task, project and tag include
+finished-early time. Completed focus counts do not.
+
 The Estimates report compares the latest estimate to all completed focus for
 each estimated task completed during the selected period. A positive
-difference means the work took more Pomodoros than planned. Projects and tags
-in this report use the task's current labels.
+difference means the work took more Pomodoros than planned. Finished-early
+time does not change that comparison, and the JSON output reports it as
+`worked_seconds`. Projects and tags in this report use the task's current
+labels.
+
+### Common flows
+
+- **You finished early.** Press `v`, or run `shell-modoro timer finish`. The
+  time stays with the task, and the timer waits on a break.
+- **Continue the rest on another task.** Press `s` on the other task, or run
+  `shell-modoro timer switch --task-id 2`. The time worked so far stays with the
+  first task.
+- **You picked the wrong task for the whole focus.** Run
+  `shell-modoro timer assign --task-id 2`, or press `A` to remove the task.
+  This re-attributes the whole interval.
+- **You marked a task done by mistake.** Select it and press `Space` or `x`
+  to reopen it, or run `shell-modoro task reopen 1`. Its logged time is kept.
 
 ## Settings and desktop integration
 
@@ -193,6 +257,13 @@ Import replaces the selected profile and writes a recovery backup first.
 Pause or cancel a running timer in the destination profile before importing.
 A timer saved while running is restored as paused. Pass `--overwrite` when
 you want an export to replace an existing file.
+
+The profile schema is version 6, which adds an index for worked time.
+Read-only commands open an earlier profile without changing it. The first
+command that writes upgrades the profile, and after that, v0.2.0 and earlier
+cannot open it. Export a backup with `data export` before you upgrade if you
+might go back. Backups exported by v0.2.0 restore in the current version.
+A v0.2.0 install rejects a backup that contains finished-early intervals.
 
 ## Scripts and AI agents
 
