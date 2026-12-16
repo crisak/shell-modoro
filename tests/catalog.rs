@@ -347,3 +347,84 @@ fn due_resolution_is_strict_and_calendar_aware() {
     assert_eq!(catalog::resolve_due("none", today).unwrap(), None);
     assert!(catalog::resolve_due("2024-2-1", today).is_err());
 }
+
+fn log(db: &rusqlite::Connection, task: i64, outcome: &str, phase: &str, minutes: i64) {
+    db.execute(
+        "INSERT INTO sessions(task_id,snapshot_task_id,phase,outcome,duration_ms,elapsed_ms,started_at_ms,ended_at_ms) VALUES (?1,?1,?2,?3,1500000,?4,0,0)",
+        rusqlite::params![task, phase, outcome, minutes * 60_000],
+    )
+    .unwrap();
+}
+
+#[test]
+fn tasks_expose_logged_focus_time() {
+    let dir = tempdir().unwrap();
+    let add = |title: &str| {
+        catalog::add_task(
+            dir.path(),
+            TaskInput {
+                title: title.into(),
+                estimate: Some(4),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+    };
+    let worked = add("worked");
+    let abandoned = add("abandoned");
+    let idle = add("idle");
+    let db = storage::open_writable(dir.path()).unwrap();
+    for _ in 0..2 {
+        log(&db, worked.id, "completed", "focus", 25);
+    }
+    log(&db, worked.id, "finished_early", "focus", 8);
+    log(&db, worked.id, "completed", "short_break", 5);
+    log(&db, abandoned.id, "canceled", "focus", 10);
+    log(&db, abandoned.id, "skipped", "focus", 3);
+    drop(db);
+
+    let shown = catalog::show_task(dir.path(), worked.id).unwrap();
+    assert_eq!(
+        (shown.focus_seconds, shown.completed_focus_count),
+        (3480, 2)
+    );
+    let listed = catalog::list_tasks(dir.path(), &TaskFilter::default()).unwrap();
+    let seconds: Vec<_> = listed.iter().map(|t| t.focus_seconds).collect();
+    assert_eq!(seconds, [3480, 0, 0]);
+    assert_eq!(listed[1].completed_focus_count, 0);
+    assert_eq!(
+        catalog::show_task(dir.path(), idle.id)
+            .unwrap()
+            .focus_seconds,
+        0
+    );
+
+    let done = catalog::set_task_status(dir.path(), worked.id, "completed").unwrap();
+    let reopened = catalog::set_task_status(dir.path(), worked.id, "pending").unwrap();
+    assert_eq!(done.focus_seconds, 3480);
+    assert_eq!(reopened.focus_seconds, 3480);
+
+    // Deleting the task detaches its history instead of reattributing it.
+    catalog::delete_task(dir.path(), worked.id, true).unwrap();
+    let rest = catalog::list_tasks(dir.path(), &TaskFilter::default()).unwrap();
+    assert!(rest.iter().all(|t| t.focus_seconds == 0));
+}
+
+#[test]
+fn profiles_before_schema_four_attribute_by_task_id() {
+    let dir = tempdir().unwrap();
+    let db = rusqlite::Connection::open(storage::database_path(dir.path())).unwrap();
+    db.execute_batch(
+        "CREATE TABLE tasks(id INTEGER PRIMARY KEY,title TEXT NOT NULL,description TEXT NOT NULL DEFAULT '',project_id INTEGER,due_date TEXT,status TEXT NOT NULL DEFAULT 'pending',priority TEXT NOT NULL DEFAULT 'normal');
+         CREATE TABLE tags(id INTEGER PRIMARY KEY,name TEXT NOT NULL);
+         CREATE TABLE task_tags(task_id INTEGER NOT NULL,tag_id INTEGER NOT NULL);
+         CREATE TABLE sessions(id INTEGER PRIMARY KEY,task_id INTEGER,phase TEXT NOT NULL,outcome TEXT NOT NULL,duration_ms INTEGER NOT NULL,elapsed_ms INTEGER NOT NULL,started_at_ms INTEGER NOT NULL,ended_at_ms INTEGER NOT NULL);
+         INSERT INTO tasks(title) VALUES('old');
+         INSERT INTO sessions(task_id,phase,outcome,duration_ms,elapsed_ms,started_at_ms,ended_at_ms) VALUES (1,'focus','completed',1500000,1500000,0,0),(1,'focus','finished_early',1500000,480000,0,0),(1,'focus','canceled',1500000,600000,0,0);
+         PRAGMA user_version=3;",
+    )
+    .unwrap();
+    drop(db);
+    let task = catalog::show_task(dir.path(), 1).unwrap();
+    assert_eq!((task.focus_seconds, task.completed_focus_count), (1980, 1));
+}

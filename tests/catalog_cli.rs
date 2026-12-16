@@ -133,3 +133,49 @@ fn estimate_and_due_flags_round_trip() {
             .success()
     );
 }
+
+#[test]
+fn task_show_and_list_report_worked_time() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("profile");
+    let run = |json: bool, args: &[&str]| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_shell-modoro"));
+        if json {
+            command.arg("--json");
+        }
+        let output = command
+            .arg("--data-dir")
+            .arg(&path)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        String::from_utf8(output.stdout).unwrap()
+    };
+    run(true, &["task", "add", "Estimated", "--estimate", "4"]);
+    run(true, &["task", "add", "Plain"]);
+    let db = shell_modoro::storage::open_writable(&path).unwrap();
+    db.execute_batch(
+        "INSERT INTO sessions(task_id,snapshot_task_id,phase,outcome,duration_ms,elapsed_ms,started_at_ms,ended_at_ms) VALUES
+         (1,1,'focus','completed',1500000,1500000,0,0),(1,1,'focus','completed',1500000,1500000,0,0),
+         (1,1,'focus','completed',1500000,1500000,0,0),(1,1,'focus','finished_early',1500000,1200000,0,0);",
+    )
+    .unwrap();
+    drop(db);
+    let shown: serde_json::Value =
+        serde_json::from_str(&run(true, &["task", "show", "1"])).unwrap();
+    assert_eq!(shown["data"]["focus_seconds"], 5700);
+    assert_eq!(shown["data"]["completed_focus_count"], 3);
+    let listed: serde_json::Value = serde_json::from_str(&run(true, &["task", "list"])).unwrap();
+    assert_eq!(listed["data"][0]["focus_seconds"], 5700);
+    assert_eq!(listed["data"][1]["focus_seconds"], 0);
+    assert!(listed["data"][1]["estimate"].is_null());
+    let reopened: serde_json::Value =
+        serde_json::from_str(&run(true, &["task", "complete", "1"])).unwrap();
+    assert_eq!(reopened["data"]["focus_seconds"], 5700);
+    assert!(
+        run(false, &["task", "show", "1"])
+            .ends_with("\nWorked: 1h 35m, 3 pomodoros (3/4 estimated)\n")
+    );
+    assert!(run(false, &["task", "show", "2"]).ends_with("\nWorked: 0m, 0 pomodoros\n"));
+}
