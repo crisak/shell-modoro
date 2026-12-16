@@ -1,0 +1,3 @@
+# Shell Modoro
+
+@AGENTS.md

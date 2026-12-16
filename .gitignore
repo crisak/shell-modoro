@@ -1,0 +1,9 @@
+/PLAN.md
+/target/
+/.local/
+*.sqlite
+*.sqlite3
+*.db
+*.sqlite-*
+*.sqlite3-*
+*.db-*
