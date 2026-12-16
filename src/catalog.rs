@@ -2,7 +2,7 @@
 use crate::storage::{self, StorageError};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
-use std::{fmt, path::Path};
+use std::{collections::HashMap, fmt, path::Path};
 
 #[derive(Debug)]
 pub enum Error {
@@ -61,6 +61,8 @@ pub struct Task {
     pub estimate: Option<u32>,
     pub completed_at_ms: Option<i64>,
     pub completed_focus_count: i64,
+    /// Elapsed seconds of logged focus intervals (completed or finished early); excludes the running interval.
+    pub focus_seconds: i64,
 }
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct TaskInput {
@@ -278,27 +280,54 @@ pub fn delete_named(path: &Path, kind: Kind, id: i64, yes: bool) -> Result<()> {
     tx.commit()?;
     Ok(())
 }
+/// Compact duration used in text output: `1h 05m`, or `12m` below an hour.
+pub fn compact_duration(seconds: i64) -> String {
+    let minutes = seconds.max(0) / 60;
+    if minutes >= 60 {
+        format!("{}h {:02}m", minutes / 60, minutes % 60)
+    } else {
+        format!("{minutes}m")
+    }
+}
+/// Per task `(completed focus count, logged focus seconds)` from one grouped query.
+/// Attribution uses the history snapshot, or the live task id before schema 4.
+fn focus_totals(db: &Connection, only: Option<i64>) -> Result<HashMap<i64, (i64, i64)>> {
+    let has_sessions: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='sessions')",
+        [],
+        |r| r.get(0),
+    )?;
+    if !has_sessions {
+        return Ok(HashMap::new());
+    }
+    let version: i64 = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
+    let column = if version >= 4 {
+        "snapshot_task_id"
+    } else {
+        "task_id"
+    };
+    let mut q = db.prepare(&format!(
+        "SELECT {column},SUM(outcome='completed'),SUM(elapsed_ms) FROM sessions \
+         WHERE phase='focus' AND outcome IN ('completed','finished_early') \
+         AND {column} IS NOT NULL AND (?1 IS NULL OR {column}=?1) GROUP BY {column}"
+    ))?;
+    let rows = q.query_map([only], |r| {
+        Ok((r.get(0)?, (r.get(1)?, r.get::<_, i64>(2)? / 1000)))
+    })?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
 fn get_task(db: &Connection, id: i64) -> Result<Task> {
+    load_task(db, id, &focus_totals(db, Some(id))?)
+}
+fn load_task(db: &Connection, id: i64, totals: &HashMap<i64, (i64, i64)>) -> Result<Task> {
     let version: i64 = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
     let columns = if version >= 5 {
         "estimate,completed_at_ms"
     } else {
         "NULL,NULL"
     };
-    let mut t=db.query_row(&format!("SELECT id,title,description,project_id,due_date,status,priority,{columns} FROM tasks WHERE id=?1"),[id],|r|Ok(Task{id:r.get(0)?,title:r.get(1)?,description:r.get(2)?,project_id:r.get(3)?,due_date:r.get(4)?,status:r.get(5)?,priority:r.get(6)?,estimate:r.get(7)?,completed_at_ms:r.get(8)?,tags:vec![],completed_focus_count:0})).optional()?.ok_or(Error::NotFound("task"))?;
-    let has_sessions: bool = db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='sessions')",
-        [],
-        |r| r.get(0),
-    )?;
-    if has_sessions {
-        let column = if version >= 4 {
-            "snapshot_task_id"
-        } else {
-            "task_id"
-        };
-        t.completed_focus_count = db.query_row(&format!("SELECT COUNT(*) FROM sessions WHERE {column}=?1 AND phase='focus' AND outcome='completed'"), [id], |r| r.get(0))?;
-    }
+    let (completed_focus_count, focus_seconds) = totals.get(&id).copied().unwrap_or((0, 0));
+    let mut t=db.query_row(&format!("SELECT id,title,description,project_id,due_date,status,priority,{columns} FROM tasks WHERE id=?1"),[id],|r|Ok(Task{id:r.get(0)?,title:r.get(1)?,description:r.get(2)?,project_id:r.get(3)?,due_date:r.get(4)?,status:r.get(5)?,priority:r.get(6)?,estimate:r.get(7)?,completed_at_ms:r.get(8)?,tags:vec![],completed_focus_count,focus_seconds})).optional()?.ok_or(Error::NotFound("task"))?;
     let mut q=db.prepare("SELECT tags.id,tags.name FROM tags JOIN task_tags ON tags.id=task_tags.tag_id WHERE task_tags.task_id=?1 ORDER BY tags.name COLLATE BINARY,tags.id")?;
     t.tags = q
         .query_map([id], |r| {
@@ -341,7 +370,10 @@ pub fn list_tasks(path: &Path, filter: &TaskFilter) -> Result<Vec<Task>> {
             |r| r.get(0),
         )?
         .collect::<rusqlite::Result<Vec<i64>>>()?;
-    ids.into_iter().map(|id| get_task(&db, id)).collect()
+    let totals = focus_totals(&db, None)?;
+    ids.into_iter()
+        .map(|id| load_task(&db, id, &totals))
+        .collect()
 }
 fn validate_refs(db: &Connection, project: Option<i64>, tags: &[i64]) -> Result<()> {
     if let Some(id) = project {
@@ -424,6 +456,7 @@ fn update_task_inner(
     if let Some(expected) = expected {
         let mut snapshot = old.clone();
         snapshot.completed_focus_count = expected.completed_focus_count;
+        snapshot.focus_seconds = expected.focus_seconds;
         if &snapshot != expected {
             return Err(Error::StaleTask);
         }
@@ -505,4 +538,39 @@ pub fn delete_task(path: &Path, id: i64, yes: bool) -> Result<()> {
     tx.execute("DELETE FROM tasks WHERE id=?1", [id])?;
     tx.commit()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn one_grouped_query_covers_every_task() {
+        let db = Connection::open_in_memory().unwrap();
+        db.pragma_update(None, "user_version", 5).unwrap();
+        db.execute_batch(
+            "CREATE TABLE sessions(id INTEGER PRIMARY KEY, task_id INTEGER, snapshot_task_id INTEGER, phase TEXT NOT NULL, outcome TEXT NOT NULL, elapsed_ms INTEGER NOT NULL);",
+        )
+        .unwrap();
+        for task in 1..=50 {
+            db.execute(
+                "INSERT INTO sessions(snapshot_task_id,phase,outcome,elapsed_ms) VALUES (?1,'focus','completed',60000),(?1,'focus','finished_early',30000),(?1,'focus','canceled',99000)",
+                [task],
+            )
+            .unwrap();
+        }
+        let totals = focus_totals(&db, None).unwrap();
+        assert_eq!(totals.len(), 50);
+        assert!(totals.values().all(|&t| t == (1, 90)));
+        assert_eq!(focus_totals(&db, Some(7)).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn compact_duration_matches_app_style() {
+        assert_eq!(compact_duration(0), "0m");
+        assert_eq!(compact_duration(59), "0m");
+        assert_eq!(compact_duration(3480), "58m");
+        assert_eq!(compact_duration(5100), "1h 25m");
+        assert_eq!(compact_duration(3900), "1h 05m");
+    }
 }
