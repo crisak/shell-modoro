@@ -2,7 +2,9 @@
 use super::app::{App, Confirm, FINISH_KEY, Hits, Modal, StatsView, Tab, worked_text};
 use super::form::{Field, Form};
 use super::runtime::{Palette, Period, PrefValue, RunState, Stats, TimerView};
+use crate::catalog::Task;
 use crate::timer::Phase;
+use chrono::NaiveDate;
 use ratatui::{
     Frame,
     layout::{Constraint, Layout, Position, Rect},
@@ -200,14 +202,65 @@ fn run_marker(state: RunState) -> &'static str {
     }
 }
 
+/// Base color of the timer: muted while paused, calm for a break, accent for
+/// focus. The phase name stays in the text, so color is never the only signal.
+fn phase_color(p: &Palette, t: &TimerView) -> Color {
+    if t.state == RunState::Paused {
+        p.muted
+    } else if matches!(t.phase, Some(Phase::ShortBreak | Phase::LongBreak)) {
+        p.success
+    } else {
+        p.accent
+    }
+}
+
+/// How a pending task's due date compares with today.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Due {
+    Overdue,
+    Today,
+}
+
+impl Due {
+    fn of(task: &Task, today: NaiveDate) -> Option<Self> {
+        if task.status == "completed" {
+            return None;
+        }
+        let due = NaiveDate::parse_from_str(task.due_date.as_deref()?, "%Y-%m-%d").ok()?;
+        match due.cmp(&today) {
+            std::cmp::Ordering::Less => Some(Self::Overdue),
+            std::cmp::Ordering::Equal => Some(Self::Today),
+            std::cmp::Ordering::Greater => None,
+        }
+    }
+
+    fn word(self) -> &'static str {
+        match self {
+            Self::Overdue => "overdue",
+            Self::Today => "due today",
+        }
+    }
+
+    fn color(self, p: &Palette) -> Color {
+        match self {
+            Self::Overdue => p.alert,
+            Self::Today => p.warning,
+        }
+    }
+}
+
+/// `1 over` when more pomodoros were completed than estimated.
+fn over_estimate(done: i64, estimate: Option<u32>) -> Option<String> {
+    let over = done - i64::from(estimate?);
+    (over > 0).then(|| format!("{over} over"))
+}
+
 fn draw_gauge(app: &App, frame: &mut Frame, area: Rect, t: &TimerView) {
     let ratio = progress(t);
-    let color = if t.state == RunState::Paused {
-        app.palette.muted
-    } else if t.phase == Some(Phase::Focus) {
+    let color = if t.state != RunState::Paused && t.phase == Some(Phase::Focus) {
         gauge_color(&app.palette, ratio)
     } else {
-        app.palette.accent
+        phase_color(&app.palette, t)
     };
     let label = format!("{} {}%", mmss(t.remaining), (ratio * 100.0).floor() as u32);
     frame.render_widget(
@@ -262,7 +315,7 @@ fn timer_lines(app: &App) -> Vec<Line<'static>> {
     let t = &status.timer;
     let phase = t.phase.map_or("", phase_name);
     let head = Style::new()
-        .fg(app.palette.accent)
+        .fg(phase_color(&app.palette, t))
         .add_modifier(Modifier::BOLD);
     let mut lines = match t.state {
         RunState::Idle => vec![
@@ -297,14 +350,18 @@ fn timer_lines(app: &App) -> Vec<Line<'static>> {
     };
     if matches!(t.state, RunState::Running | RunState::Paused) && t.phase == Some(Phase::Focus) {
         let title = task_title(app, t).unwrap_or_else(|| "No task · s to assign".into());
+        let done = t.task_completed_focus.unwrap_or(0);
         let progress = t.task_estimate.map_or_else(String::new, |estimate| {
-            format!(
-                " · {}/{} focus",
-                t.task_completed_focus.unwrap_or(0),
-                estimate
-            )
+            format!(" · {done}/{estimate} focus")
         });
-        lines.push(Line::from(format!("{title}{progress}")));
+        let mut line = vec![Span::raw(format!("{title}{progress}"))];
+        if let Some(over) = over_estimate(i64::from(done), t.task_estimate) {
+            line.push(Span::styled(
+                format!(" ({over})"),
+                Style::new().fg(app.palette.warning),
+            ));
+        }
+        lines.push(Line::from(line));
         if let Some(notice) = completed_notice(app) {
             lines.push(Line::styled(notice, muted));
         }
@@ -328,19 +385,38 @@ fn draw_timer(app: &App, frame: &mut Frame, area: Rect) {
     }
 }
 
-fn stats_lines(stats: &Result<Stats, String>, error: Style) -> Vec<Line<'static>> {
+/// A muted label followed by an emphasized value.
+fn metric(p: &Palette, label: &str, value: String, tail: &str) -> Line<'static> {
+    Line::from(vec![
+        Span::styled(format!("{label}: "), Style::new().fg(p.muted)),
+        Span::styled(value, Style::new().fg(p.info).add_modifier(Modifier::BOLD)),
+        Span::styled(tail.to_string(), Style::new().fg(p.muted)),
+    ])
+}
+
+fn stats_lines(stats: &Result<Stats, String>, p: &Palette) -> Vec<Line<'static>> {
     match stats {
         Ok(s) => vec![
-            Line::from(format!("Focus completed: {}", s.completed_focus)),
-            Line::from(format!("Breaks completed: {}", s.completed_breaks)),
-            Line::from(format!("Focus time: {}", hm(s.focus_time))),
-            Line::from(format!(
-                "Finished early: {} (worked time, not pomodoros)",
-                s.finished_early
-            )),
-            Line::from(format!("Canceled: {}  Skipped: {}", s.canceled, s.skipped)),
+            metric(p, "Focus completed", s.completed_focus.to_string(), ""),
+            metric(p, "Breaks completed", s.completed_breaks.to_string(), ""),
+            metric(p, "Focus time", hm(s.focus_time), ""),
+            metric(
+                p,
+                "Finished early",
+                s.finished_early.to_string(),
+                " (worked time, not pomodoros)",
+            ),
+            Line::from(vec![
+                Span::styled("Canceled: ", Style::new().fg(p.muted)),
+                Span::styled(s.canceled.to_string(), Style::new().fg(p.info)),
+                Span::styled("  Skipped: ", Style::new().fg(p.muted)),
+                Span::styled(s.skipped.to_string(), Style::new().fg(p.info)),
+            ]),
         ],
-        Err(e) => vec![Line::styled(format!("Unavailable: {e}"), error)],
+        Err(e) => vec![Line::styled(
+            format!("Unavailable: {e}"),
+            Style::new().fg(p.error),
+        )],
     }
 }
 
@@ -353,7 +429,7 @@ fn worker_line(app: &App) -> Line<'static> {
                 "stopped"
             };
             let style = if s.worker.running {
-                Style::new().fg(app.palette.accent)
+                Style::new().fg(app.palette.success)
             } else {
                 Style::new().fg(app.palette.error)
             };
@@ -390,11 +466,10 @@ fn draw_sidebar(app: &mut App, frame: &mut Frame, area: Rect) {
         vec![Constraint::Length(timer_height), Constraint::Min(3)]
     };
     let areas = Layout::vertical(rows).split(area);
-    let err = Style::new().fg(app.palette.error);
     draw_timer(app, frame, areas[0]);
     if show_stats {
         frame.render_widget(
-            Paragraph::new(stats_lines(&app.stats[0], err))
+            Paragraph::new(stats_lines(&app.stats[0], &app.palette))
                 .wrap(Wrap { trim: true })
                 .block(Block::bordered().title("Today")),
             areas[1],
@@ -443,7 +518,10 @@ fn draw_strip(app: &App, frame: &mut Frame, area: Rect) {
     let today = app.stats[0]
         .as_ref()
         .map_or(String::new(), |s| format!(" | today {}", s.completed_focus));
-    let style = Style::new().fg(app.palette.accent);
+    let style = Style::new().fg(match &app.status {
+        Ok(s) => phase_color(&app.palette, &s.timer),
+        Err(_) => app.palette.accent,
+    });
     let text = format!("{timer} | {worker}{today}");
     let [area, hint] = Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).areas(area);
     if let Some(notice) = completed_notice(app) {
@@ -551,17 +629,76 @@ fn worked_line(t: &crate::catalog::Task) -> String {
     }
 }
 
+/// The detail panel: status, worked time, markers with project and tags, then
+/// the description. Words back every color.
+fn task_details(app: &App, t: &Task) -> Vec<Line<'static>> {
+    let p = &app.palette;
+    let due = Due::of(t, app.today);
+    let mut status = vec![Span::raw(format!("{} | {} | ", t.status, t.priority))];
+    status.push(match (&t.due_date, due) {
+        (Some(date), Some(due)) => Span::styled(date.clone(), Style::new().fg(due.color(p))),
+        (Some(date), None) => Span::raw(date.clone()),
+        (None, _) => Span::raw("no due date"),
+    });
+    let mut worked = vec![Span::raw(worked_line(t))];
+    if let Some(over) = over_estimate(t.completed_focus_count, t.estimate) {
+        worked.push(Span::styled(
+            format!(" ({over})"),
+            Style::new().fg(p.warning),
+        ));
+    }
+    let mut marks = Vec::new();
+    let mut mark = |span: Span<'static>| {
+        if !marks.is_empty() {
+            marks.push(Span::raw("  "));
+        }
+        marks.push(span);
+    };
+    if let Some(due) = due {
+        mark(Span::styled(
+            due.word(),
+            Style::new().fg(due.color(p)).add_modifier(Modifier::BOLD),
+        ));
+    }
+    if let Some(project) = t
+        .project_id
+        .and_then(|id| app.projects.iter().find(|project| project.id == id))
+    {
+        mark(Span::styled(
+            format!("@{}", project.name),
+            Style::new().fg(p.info),
+        ));
+    }
+    for tag in &t.tags {
+        mark(Span::styled(
+            format!("#{}", tag.name),
+            Style::new().fg(p.success),
+        ));
+    }
+    vec![
+        Line::from(status),
+        Line::from(worked),
+        Line::from(marks),
+        Line::from(if t.description.is_empty() {
+            "(no description)".to_string()
+        } else {
+            t.description.clone()
+        }),
+    ]
+}
+
 fn draw_content(app: &mut App, frame: &mut Frame, area: Rect) {
     match app.tab {
         Tab::Tasks => {
             let (list_area, detail) = if area.height >= 14 {
                 let [a, b] =
-                    Layout::vertical([Constraint::Min(5), Constraint::Length(5)]).areas(area);
+                    Layout::vertical([Constraint::Min(5), Constraint::Length(6)]).areas(area);
                 (a, Some(b))
             } else {
                 (area, None)
             };
             let running = active(app).and_then(|t| t.task_id.map(|id| (id, t.state)));
+            let today = app.today;
             let p = &app.palette;
             let mut items = Vec::new();
             let mut last_status = None;
@@ -585,6 +722,24 @@ fn draw_content(app: &mut App, frame: &mut Frame, area: Rect) {
                     .due_date
                     .as_deref()
                     .map_or(String::new(), |d| format!(" due {d}"));
+                let is_running = running.is_some_and(|(id, _)| id == t.id);
+                // Completed rows stay dimmed and the running row stays one
+                // highlight, so only the alerts keep their own color there.
+                let quiet = completed || is_running;
+                let tinted = |color: Color| {
+                    if quiet {
+                        Style::new()
+                    } else {
+                        Style::new().fg(color)
+                    }
+                };
+                let alert = |color: Option<Color>| {
+                    if completed {
+                        Style::new()
+                    } else {
+                        color.map_or_else(Style::new, |color| Style::new().fg(color))
+                    }
+                };
                 let mark = if t.status == "completed" {
                     "[x]"
                 } else {
@@ -607,6 +762,9 @@ fn draw_content(app: &mut App, frame: &mut Frame, area: Rect) {
                         format!("[{actual}/{estimate}] ")
                     }
                 });
+                let estimate_style =
+                    alert(over_estimate(t.completed_focus_count, t.estimate).map(|_| p.warning));
+                let due_style = alert(Due::of(t, today).map(|due| due.color(p)));
                 let worked = if t.focus_seconds > 0 && list_area.width >= WORKED_MARKER_WIDTH {
                     format!(" · {}", worked_text(t.focus_seconds))
                 } else {
@@ -618,12 +776,14 @@ fn draw_content(app: &mut App, frame: &mut Frame, area: Rect) {
                         format!("{icon}{word}"),
                         Style::new().fg(if completed { p.muted } else { color }),
                     ),
-                    Span::raw(format!(
-                        " #{} {estimate}{}{worked}{project}{tags}{due}",
-                        t.id, t.title
-                    )),
+                    Span::raw(format!(" #{} ", t.id)),
+                    Span::styled(estimate, estimate_style),
+                    Span::raw(format!("{}{worked}", t.title)),
+                    Span::styled(project, tinted(p.info)),
+                    Span::styled(tags, tinted(p.success)),
+                    Span::styled(due, due_style),
                 ]);
-                items.push(if running.is_some_and(|(id, _)| id == t.id) {
+                items.push(if is_running {
                     ListItem::new(line).style(
                         Style::new()
                             .fg(p.accent)
@@ -647,20 +807,7 @@ fn draw_content(app: &mut App, frame: &mut Frame, area: Rect) {
             );
             if let Some(detail) = detail {
                 let lines = match app.selected_task() {
-                    Some(t) => vec![
-                        Line::from(format!(
-                            "{} | {} | {}",
-                            t.status,
-                            t.priority,
-                            t.due_date.as_deref().unwrap_or("no due date")
-                        )),
-                        Line::from(worked_line(t)),
-                        Line::from(if t.description.is_empty() {
-                            "(no description)".to_string()
-                        } else {
-                            t.description.clone()
-                        }),
-                    ],
+                    Some(t) => task_details(app, t),
                     None => vec![],
                 };
                 frame.render_widget(
@@ -677,9 +824,19 @@ fn draw_content(app: &mut App, frame: &mut Frame, area: Rect) {
             } else {
                 (&app.tags, "Tags")
             };
+            let color = if app.tab == Tab::Projects {
+                app.palette.info
+            } else {
+                app.palette.success
+            };
             let items = list
                 .iter()
-                .map(|n| ListItem::new(format!("#{} {}", n.id, n.name)))
+                .map(|n| {
+                    ListItem::new(Line::from(vec![
+                        Span::styled(format!("#{} ", n.id), Style::new().fg(app.palette.muted)),
+                        Span::styled(n.name.clone(), Style::new().fg(color)),
+                    ]))
+                })
                 .collect();
             let title = format!("{name} ({})", list.len());
             let empty = format!("No {}. Press a to add one.", name.to_lowercase());
@@ -718,7 +875,7 @@ fn draw_stats(app: &mut App, frame: &mut Frame, area: Rect) {
     );
     let stats = app.current_stats();
     if app.stats_view == StatsView::Overview || stats.is_err() {
-        let lines = stats_lines(stats, Style::new().fg(app.palette.error));
+        let lines = stats_lines(stats, &app.palette);
         frame.render_widget(
             Paragraph::new(lines).block(Block::bordered().title("Stats")),
             content,
@@ -790,6 +947,7 @@ fn draw_stats(app: &mut App, frame: &mut Frame, area: Rect) {
             "No project",
         )
     };
+    let (info, muted) = (app.palette.info, app.palette.muted);
     let items = stats
         .as_ref()
         .into_iter()
@@ -807,7 +965,14 @@ fn draw_stats(app: &mut App, frame: &mut Frame, area: Rect) {
             } else {
                 hm(group.focus_time)
             };
-            ListItem::new(format!("{time}  {} focus  {name}", group.completed_focus))
+            ListItem::new(Line::from(vec![
+                Span::styled(time, Style::new().fg(info)),
+                Span::styled(
+                    format!("  {} focus  ", group.completed_focus),
+                    Style::new().fg(muted),
+                ),
+                Span::raw(name),
+            ]))
         })
         .collect();
     draw_list(
@@ -899,16 +1064,22 @@ fn draw_settings(app: &mut App, frame: &mut Frame, area: Rect) {
         .iter()
         .enumerate()
         .map(|(i, p)| {
-            let value = match &p.value {
-                PrefValue::Bool(on) => if *on { "[x] on" } else { "[ ] off" }.to_string(),
-                PrefValue::Number { value, .. } => format!("< {value} >"),
-                PrefValue::Choice { options, selected } => {
-                    format!("< {} >", options.get(*selected).map_or("?", |s| s))
-                }
+            let (value, color) = match &p.value {
+                PrefValue::Bool(true) => ("[x] on".to_string(), app.palette.success),
+                PrefValue::Bool(false) => ("[ ] off".to_string(), app.palette.muted),
+                PrefValue::Number { value, .. } => (format!("< {value} >"), app.palette.info),
+                PrefValue::Choice { options, selected } => (
+                    format!("< {} >", options.get(*selected).map_or("?", |s| s)),
+                    app.palette.info,
+                ),
             };
             let changed = if saved.get(i) == Some(p) { "" } else { " *" };
             let label: String = p.label.chars().take(label_width).collect();
-            ListItem::new(format!("{label:<label_width$} {value}{changed}"))
+            ListItem::new(Line::from(vec![
+                Span::raw(format!("{label:<label_width$} ")),
+                Span::styled(value, Style::new().fg(color)),
+                Span::styled(changed, Style::new().fg(app.palette.warning)),
+            ]))
         })
         .collect();
     draw_list(
