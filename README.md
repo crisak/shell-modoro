@@ -89,13 +89,12 @@ install assets in user directories. `shell-modoro integration status` reports
 what the application detected and installed. Set `bar` to `false` to hide the
 indicator without removing its files.
 
-Desktop alerts use `notify-send`; sound uses an available PipeWire,
-PulseAudio or ALSA player. Delivery is retried a bounded number of times
+Desktop alerts use the Omarchy sender or `notify-send`. Sound uses a supported
+local audio player. Delivery is retried a bounded number of times
 after failures. A process crash between delivery and confirmation can
 repeat an external alert. History records the interval once.
 
-The application's timer and backup tests use disposable profiles. Test
-desktop alerts and audio with your desktop session when installing the app.
+The application's timer and backup tests use disposable profiles.
 
 Device sync, phone notifications, a desktop GUI and official macOS or
 Windows support are future work.

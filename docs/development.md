@@ -6,11 +6,11 @@ review changes that affect more than one owner.
 ## Entry points and profiles
 
 The binary owns argument parsing and presentation. The library owns profile
-selection and will expose shared use cases as they land. Commands accept a
+selection and shared use cases. Commands accept a
 global `--data-dir <path>`. Otherwise use the absolute `XDG_DATA_HOME` path or
 fall back to `$HOME/.local/share`, under a `shell-modoro` subdirectory. Store the
-profile database as `shell-modoro.sqlite3`. Resolving a profile or running
-`doctor` does not create directories or open SQLite.
+profile database as `shell-modoro.sqlite3`. Resolving a profile does not touch the
+filesystem. `doctor` inspects an existing database in read-only mode.
 
 The JSON envelope has three keys. `version` is the response schema version,
 `data` holds the command payload on success, and `error` is null on success
@@ -19,7 +19,7 @@ On failure `data` is null and the process exits nonzero. Syntax errors use
 status 2. Print exactly one JSON document to stdout in JSON mode, and preserve
 the standard text for `--help` and `--version`.
 
-## First storage migration
+## Storage ownership
 
 Storage owns SQLite opening and migrations. Use SQLite's `user_version` for
 schema versioning, a single transaction to check and migrate the schema, foreign
@@ -32,14 +32,16 @@ private permissions on Linux and preserve permissions on existing paths.
 The first migration creates `projects` with a positive SQLite integer ID and
 a unique name. Automatically assigned IDs are never reused after deletion. An
 application write trims surrounding whitespace and rejects an empty name.
-Name comparisons are case-sensitive. The storage slice owns the migration.
+Name comparisons are case-sensitive. Later migrations add task relationships,
+preferences, timer state and history. Storage runs all pending migrations in
+one transaction. Older binaries reject a newer schema.
 
-## First timer slice
+## Timer ownership
 
 The timer domain is a pure state machine. It owns phases `focus`,
 `short_break` and `long_break`, states `idle`, `running`, `paused` and
-`waiting`, and results `completed`, `canceled` and `skipped`. The app will
-own task eligibility, the time source, persistence and notifications. Use
+`waiting`, and results `completed`, `canceled` and `skipped`. The session
+module owns task eligibility, the time source, persistence and the notification queue. Use
 `Duration` for lengths and caller-supplied elapsed time for transitions.
 
 Start from idle with focus or from waiting with its pending phase. Snapshot the
@@ -51,10 +53,11 @@ results without counting a completed focus. Only an elapsed interval produces a
 completed result. A finished or skipped break proposes focus. A completed focus
 proposes a long break at the snapshotted cadence, using the committed count of
 completed foci plus this completion. Otherwise it proposes a short break.
-Start the pending phase explicitly in this slice. Automatic advance and clock
-recovery will use this contract when persistence is in place.
+The session module starts the pending phase explicitly or automatically after
+recording completion. A durable checkpoint lets the worker restore a paused
+interval when a boot has ended.
 
 Use defaults of 25, 5 and 15 minutes with a long break every four completed foci.
 Reject zero durations and zero cadence. Invalid transitions leave the prior
-state unchanged. Returning a result from the domain does not write history;
-the future shared case of use must commit the transition and result together.
+state unchanged. The session module commits the transition and its history
+record together.
