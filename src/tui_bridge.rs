@@ -73,6 +73,7 @@ impl Runtime for LiveRuntime {
                 remaining: Duration::from_secs(value["remaining_seconds"].as_u64().unwrap_or(0)),
                 duration: Duration::from_secs(value["duration_seconds"].as_u64().unwrap_or(0)),
                 task_id: value["task_id"].as_i64(),
+                task_name: value["task_name"].as_str().map(str::to_owned),
             },
             worker: WorkerView {
                 running,
@@ -162,7 +163,7 @@ impl Runtime for LiveRuntime {
             ));
         }
         for (key, label) in [
-            ("auto_advance", "Advance automatically"),
+            ("auto_advance", "Start next interval automatically"),
             ("notification", "Desktop notifications"),
             ("sound", "Play completion sound"),
             ("bar", "Show desktop timer"),
@@ -276,6 +277,8 @@ impl Runtime for LiveRuntime {
             text: color(theme.foreground),
             muted: color(theme.muted),
             error: color(theme.red),
+            warning: color(theme.yellow),
+            alert: color(theme.red),
         })
     }
 }
@@ -285,6 +288,26 @@ fn pref(key: &str, label: &str, value: PrefValue) -> Pref {
         key: key.into(),
         label: label.into(),
         value,
+        help: help(key).into(),
+    }
+}
+
+fn help(key: &str) -> &'static str {
+    match key {
+        "focus_minutes" => "Length of a focus interval.",
+        "short_break_minutes" => "Length of a short break.",
+        "long_break_minutes" => "Length of a long break.",
+        "long_break_every" => "Take a long break after this many focus intervals.",
+        "auto_advance" => {
+            "Off (default): wait for a manual start after each focus or break. On: the next interval starts by itself; an automatic focus has no task."
+        }
+        "notification" => "Show a desktop notification when an interval ends.",
+        "sound" => "Play a sound when an interval ends.",
+        "bar" => "Show the running timer in the desktop bar.",
+        "autostart" => "Start the background worker when you log in.",
+        "interruption" => "Whether a running interval continues or pauses when interrupted.",
+        "theme" => "Colors: auto follows the desktop; p loads a palette file.",
+        _ => "",
     }
 }
 

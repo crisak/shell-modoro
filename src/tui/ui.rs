@@ -1,14 +1,15 @@
 //! Rendering. Drawing performs no I/O; it records click targets in `App::hits`.
 use super::app::{App, Confirm, Hits, Modal, StatsView, Tab};
 use super::form::{Field, Form};
-use super::runtime::{Period, PrefValue, RunState, Stats};
+use super::runtime::{Palette, Period, PrefValue, RunState, Stats, TimerView};
 use crate::timer::Phase;
 use ratatui::{
     Frame,
     layout::{Constraint, Layout, Position, Rect},
-    style::{Modifier, Style},
+    style::{Color, Modifier, Style},
+    symbols,
     text::{Line, Span},
-    widgets::{Block, Clear, List, ListItem, Paragraph, Wrap},
+    widgets::{Block, Borders, Clear, LineGauge, List, ListItem, Paragraph, Wrap},
 };
 use std::time::Duration;
 
@@ -118,11 +119,86 @@ fn draw_tabs(app: &mut App, frame: &mut Frame, area: Rect) {
     frame.render_widget(Line::from(spans), area);
 }
 
-fn task_title(app: &App, id: i64) -> String {
-    app.tasks
-        .iter()
-        .find(|t| t.id == id)
-        .map_or_else(|| format!("#{id}"), |t| format!("#{id} {}", t.title))
+fn task_title(app: &App, id: i64, name: Option<&str>) -> String {
+    name.map(str::to_owned)
+        .or_else(|| {
+            app.tasks
+                .iter()
+                .find(|t| t.id == id)
+                .map(|t| t.title.clone())
+        })
+        .map_or_else(|| format!("#{id}"), |title| format!("#{id} {title}"))
+}
+
+/// The focus or break interval that is running or paused, if any.
+fn active(app: &App) -> Option<&TimerView> {
+    let status = app.status.as_ref().ok()?;
+    matches!(status.timer.state, RunState::Running | RunState::Paused).then_some(&status.timer)
+}
+
+fn lerp(a: u8, b: u8, t: f64) -> u8 {
+    (f64::from(a) + (f64::from(b) - f64::from(a)) * t).round() as u8
+}
+
+fn mix(from: Color, to: Color, t: f64) -> Color {
+    match (from, to) {
+        (Color::Rgb(r1, g1, b1), Color::Rgb(r2, g2, b2)) => {
+            Color::Rgb(lerp(r1, r2, t), lerp(g1, g2, t), lerp(b1, b2, t))
+        }
+        // Named colors cannot blend: switch halfway instead.
+        _ if t < 0.5 => from,
+        _ => to,
+    }
+}
+
+/// Focus gauge color: accent, then warning from 50%, then alert at the end.
+fn gauge_color(p: &Palette, ratio: f64) -> Color {
+    if ratio < 0.5 {
+        p.accent
+    } else if ratio < 0.8 {
+        mix(p.accent, p.warning, (ratio - 0.5) / 0.3)
+    } else {
+        mix(p.warning, p.alert, (ratio - 0.8) / 0.2)
+    }
+}
+
+fn progress(t: &TimerView) -> f64 {
+    if t.duration.is_zero() {
+        0.0
+    } else {
+        (t.duration.saturating_sub(t.remaining).as_secs_f64() / t.duration.as_secs_f64())
+            .clamp(0.0, 1.0)
+    }
+}
+
+fn run_marker(state: RunState) -> &'static str {
+    if state == RunState::Paused {
+        "‖"
+    } else {
+        "▶"
+    }
+}
+
+fn draw_gauge(app: &App, frame: &mut Frame, area: Rect, t: &TimerView) {
+    let ratio = progress(t);
+    let color = if t.state == RunState::Paused {
+        app.palette.muted
+    } else if t.phase == Some(Phase::Focus) {
+        gauge_color(&app.palette, ratio)
+    } else {
+        app.palette.accent
+    };
+    let label = format!("{} {}%", mmss(t.remaining), (ratio * 100.0).floor() as u32);
+    frame.render_widget(
+        LineGauge::default()
+            .ratio(ratio)
+            .label(label)
+            .filled_symbol(symbols::line::THICK_HORIZONTAL)
+            .unfilled_symbol(symbols::line::THICK_HORIZONTAL)
+            .filled_style(Style::new().fg(color))
+            .unfilled_style(Style::new().fg(app.palette.muted)),
+        area,
+    );
 }
 
 fn timer_lines(app: &App) -> Vec<Line<'static>> {
@@ -134,6 +210,9 @@ fn timer_lines(app: &App) -> Vec<Line<'static>> {
     };
     let t = &status.timer;
     let phase = t.phase.map_or("", phase_name);
+    let head = Style::new()
+        .fg(app.palette.accent)
+        .add_modifier(Modifier::BOLD);
     let mut lines = match t.state {
         RunState::Idle => vec![
             Line::styled("Idle", muted),
@@ -145,42 +224,46 @@ fn timer_lines(app: &App) -> Vec<Line<'static>> {
             } else {
                 "paused"
             };
-            let elapsed = t.duration.saturating_sub(t.remaining).as_secs_f64();
-            let ratio = if t.duration.is_zero() {
-                0.0
-            } else {
-                (elapsed / t.duration.as_secs_f64()).clamp(0.0, 1.0)
-            };
-            let filled = (ratio * 20.0).round() as usize;
             vec![
-                Line::styled(
-                    format!("{phase} {label}"),
-                    Style::new()
-                        .fg(app.palette.accent)
-                        .add_modifier(Modifier::BOLD),
-                ),
-                Line::from(format!("{}  of {}", mmss(t.remaining), mmss(t.duration))),
+                Line::styled(format!("{} {phase} {label}", run_marker(t.state)), head),
                 Line::from(format!(
-                    "[{}{}]",
-                    "#".repeat(filled),
-                    "-".repeat(20 - filled)
+                    "{} left of {}",
+                    mmss(t.remaining),
+                    mmss(t.duration)
                 )),
             ]
         }
-        RunState::Waiting => vec![
-            Line::styled(
-                format!("Next: {phase}"),
-                Style::new()
-                    .fg(app.palette.accent)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Line::from("Press n to start it"),
-        ],
+        RunState::Waiting => {
+            let mut lines = vec![Line::styled(format!("Next: {phase} (waiting)"), head)];
+            if t.phase == Some(Phase::Focus) {
+                lines.push(Line::from("s: focus on selected task"));
+                lines.push(Line::from("n: focus without a task"));
+            } else {
+                lines.push(Line::from("n: start the break"));
+            }
+            lines
+        }
     };
     if let (Some(id), RunState::Running | RunState::Paused) = (t.task_id, t.state) {
-        lines.push(Line::from(task_title(app, id)));
+        lines.push(Line::from(task_title(app, id, t.task_name.as_deref())));
     }
     lines
+}
+
+fn draw_timer(app: &App, frame: &mut Frame, area: Rect) {
+    let block = Block::bordered().title("Timer");
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    let lines = timer_lines(app);
+    match active(app) {
+        Some(t) if inner.height >= 4 => {
+            let [text, gauge] =
+                Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).areas(inner);
+            frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }), text);
+            draw_gauge(app, frame, gauge, t);
+        }
+        _ => frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }), inner),
+    }
 }
 
 fn stats_lines(stats: &Result<Stats, String>, error: Style) -> Vec<Line<'static>> {
@@ -237,12 +320,7 @@ fn draw_sidebar(app: &mut App, frame: &mut Frame, area: Rect) {
     };
     let areas = Layout::vertical(rows).split(area);
     let err = Style::new().fg(app.palette.error);
-    frame.render_widget(
-        Paragraph::new(timer_lines(app))
-            .wrap(Wrap { trim: true })
-            .block(Block::bordered().title("Timer")),
-        areas[0],
-    );
+    draw_timer(app, frame, areas[0]);
     if show_stats {
         frame.render_widget(
             Paragraph::new(stats_lines(&app.stats[0], err))
@@ -263,7 +341,8 @@ fn draw_strip(app: &App, frame: &mut Frame, area: Rect) {
     let timer = match &app.status {
         Ok(s) => match (s.timer.state, s.timer.phase) {
             (RunState::Running | RunState::Paused, Some(p)) => format!(
-                "{} {} {}{}",
+                "{} {} {} {}{}",
+                run_marker(s.timer.state),
                 phase_name(p),
                 mmss(s.timer.remaining),
                 if s.timer.state == RunState::Paused {
@@ -271,10 +350,13 @@ fn draw_strip(app: &App, frame: &mut Frame, area: Rect) {
                 } else {
                     ""
                 },
-                s.timer
-                    .task_id
-                    .map_or(String::new(), |id| task_title(app, id)),
+                s.timer.task_id.map_or(String::new(), |id| task_title(
+                    app,
+                    id,
+                    s.timer.task_name.as_deref()
+                )),
             ),
+            (RunState::Waiting, Some(Phase::Focus)) => "Next: Focus (s task, n none)".into(),
             (RunState::Waiting, Some(p)) => format!("Next: {} (n)", phase_name(p)),
             _ => "Idle".into(),
         },
@@ -289,10 +371,16 @@ fn draw_strip(app: &App, frame: &mut Frame, area: Rect) {
         .as_ref()
         .map_or(String::new(), |s| format!(" | today {}", s.completed_focus));
     let style = Style::new().fg(app.palette.accent);
-    frame.render_widget(
-        Paragraph::new(format!("{timer} | {worker}{today}")).style(style),
-        area,
-    );
+    let text = format!("{timer} | {worker}{today}");
+    match active(app) {
+        Some(t) if area.width >= 64 => {
+            let [text_area, gauge] =
+                Layout::horizontal([Constraint::Min(30), Constraint::Length(18)]).areas(area);
+            frame.render_widget(Paragraph::new(text).style(style), text_area);
+            draw_gauge(app, frame, gauge, t);
+        }
+        _ => frame.render_widget(Paragraph::new(text).style(style), area),
+    }
 }
 
 fn filter_summary(app: &App) -> String {
@@ -366,6 +454,8 @@ fn draw_content(app: &mut App, frame: &mut Frame, area: Rect) {
             } else {
                 (area, None)
             };
+            let running = active(app).and_then(|t| t.task_id.map(|id| (id, t.state)));
+            let p = &app.palette;
             let items = app
                 .tasks
                 .iter()
@@ -384,15 +474,29 @@ fn draw_content(app: &mut App, frame: &mut Frame, area: Rect) {
                     } else {
                         "[ ]"
                     };
-                    let pri = match t.priority.as_str() {
-                        "high" => "!",
-                        "low" => "-",
+                    let (icon, word, color) = match t.priority.as_str() {
+                        "high" => ("▲", "high", p.alert),
+                        "low" => ("▽", "low ", p.muted),
+                        _ => ("●", "norm", p.text),
+                    };
+                    let run = match running {
+                        Some((id, state)) if id == t.id => run_marker(state),
                         _ => " ",
                     };
-                    ListItem::new(format!(
-                        "{mark} {pri} #{} {}{project}{tags}{due}",
-                        t.id, t.title
-                    ))
+                    let line = Line::from(vec![
+                        Span::raw(format!("{run} {mark} ")),
+                        Span::styled(format!("{icon}{word}"), Style::new().fg(color)),
+                        Span::raw(format!(" #{} {}{project}{tags}{due}", t.id, t.title)),
+                    ]);
+                    if running.is_some_and(|(id, _)| id == t.id) {
+                        ListItem::new(line).style(
+                            Style::new()
+                                .fg(p.accent)
+                                .add_modifier(Modifier::BOLD | Modifier::UNDERLINED),
+                        )
+                    } else {
+                        ListItem::new(line)
+                    }
                 })
                 .collect();
             let title = format!("Tasks ({}){}", app.tasks.len(), filter_summary(app));
@@ -561,11 +665,27 @@ fn draw_stats_options<T: Copy + PartialEq>(
 }
 
 fn draw_settings(app: &mut App, frame: &mut Frame, area: Rect) {
-    let dirty = app.prefs_dirty();
-    let title = if dirty {
-        "Settings (unsaved: w saves, Esc discards)"
+    let changes = match &app.prefs {
+        Ok(saved) => app
+            .edited
+            .iter()
+            .zip(saved)
+            .filter(|(edited, saved)| edited != saved)
+            .count(),
+        Err(_) => 0,
+    };
+    let title: Line = if changes > 0 {
+        Line::from(vec![
+            Span::raw("Settings "),
+            Span::styled(
+                format!("- {changes} unsaved: w saves, Esc discards"),
+                Style::new()
+                    .fg(app.palette.warning)
+                    .add_modifier(Modifier::BOLD),
+            ),
+        ])
     } else {
-        "Settings"
+        Line::from("Settings")
     };
     if let Err(e) = &app.prefs {
         frame.render_widget(
@@ -577,6 +697,14 @@ fn draw_settings(app: &mut App, frame: &mut Frame, area: Rect) {
         );
         return;
     }
+    let help_height = match area.height {
+        0..=6 => 0,
+        7..=10 => 3,
+        _ => 4,
+    };
+    let [list_area, help_area] =
+        Layout::vertical([Constraint::Min(3), Constraint::Length(help_height)]).areas(area);
+    let label_width = (area.width as usize).saturating_sub(20).clamp(8, 35);
     let saved = app.prefs.clone().unwrap_or_default();
     let items = app
         .edited
@@ -591,18 +719,32 @@ fn draw_settings(app: &mut App, frame: &mut Frame, area: Rect) {
                 }
             };
             let changed = if saved.get(i) == Some(p) { "" } else { " *" };
-            ListItem::new(format!("{:<26}{value}{changed}", p.label))
+            let label: String = p.label.chars().take(label_width).collect();
+            ListItem::new(format!("{label:<label_width$} {value}{changed}"))
         })
         .collect();
     draw_list(
         app,
         frame,
-        area,
+        list_area,
         Tab::Settings,
         title.into(),
         items,
         "No preferences.",
     );
+    if help_height > 0
+        && let Some(pref) = app.lists[Tab::Settings.index()]
+            .selected()
+            .and_then(|i| app.edited.get(i))
+    {
+        frame.render_widget(
+            Paragraph::new(pref.help.clone())
+                .style(Style::new().fg(app.palette.text))
+                .wrap(Wrap { trim: true })
+                .block(Block::new().borders(Borders::TOP).title(pref.label.clone())),
+            help_area,
+        );
+    }
 }
 
 fn draw_footer(app: &App, frame: &mut Frame, area: Rect) {
@@ -629,7 +771,10 @@ fn draw_footer(app: &App, frame: &mut Frame, area: Rect) {
         (Tab::Projects | Tab::Tags, _) => "a add  e rename  d delete  Esc back  ? help  q quit",
         (Tab::Stats, true) => "d day  w week  m month  b breakdown  ↑/↓ scroll  Esc back  ? help",
         (Tab::Stats, false) => "d/w/m period  b breakdown  ↑/↓ scroll",
-        (Tab::Settings, _) => "arrows change  w save  Esc discard  ? help  q quit",
+        (Tab::Settings, _) if app.prefs_dirty() => {
+            "arrows change  w save  Esc discard  ? help  q quit"
+        }
+        (Tab::Settings, _) => "arrows change  w save  Esc back  ? help  q quit",
     };
     frame.render_widget(
         Paragraph::new(vec![

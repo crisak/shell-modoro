@@ -33,6 +33,9 @@ pub struct TimerView {
     /// Length of the active interval.
     pub duration: Duration,
     pub task_id: Option<i64>,
+    /// Title of the task saved with the interval; shown even when a list
+    /// filter hides the task.
+    pub task_name: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -120,6 +123,8 @@ pub struct Pref {
     pub key: String,
     pub label: String,
     pub value: PrefValue,
+    /// One or two short sentences explaining the setting.
+    pub help: String,
 }
 
 /// Colors that the desktop theme source supplies.
@@ -130,6 +135,10 @@ pub struct Palette {
     pub text: Color,
     pub muted: Color,
     pub error: Color,
+    /// Midpoint of the focus gauge, between `accent` and `alert`.
+    pub warning: Color,
+    /// End of the focus gauge and high priority.
+    pub alert: Color,
 }
 
 impl Default for Palette {
@@ -140,6 +149,8 @@ impl Default for Palette {
             text: Color::Reset,
             muted: Color::DarkGray,
             error: Color::Red,
+            warning: Color::Yellow,
+            alert: Color::Red,
         }
     }
 }
