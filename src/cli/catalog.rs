@@ -180,6 +180,18 @@ fn error(e: catalog::Error) -> CliError {
     };
     CliError::new(code, safe_text(&e.to_string()))
 }
+fn worked_line(task: &catalog::Task) -> String {
+    let count = task.completed_focus_count;
+    let noun = if count == 1 { "pomodoro" } else { "pomodoros" };
+    let mut line = format!(
+        "Worked: {}, {count} {noun}",
+        catalog::compact_duration(task.focus_seconds)
+    );
+    if let Some(estimate) = task.estimate {
+        line.push_str(&format!(" ({count}/{estimate} estimated)"));
+    }
+    line
+}
 pub fn task(path: &Path, args: TaskArgs) -> CliResult {
     match args.command {
         TaskCommand::Add {
@@ -235,7 +247,14 @@ pub fn task(path: &Path, args: TaskArgs) -> CliResult {
             )
             .map_err(error)?,
         ),
-        TaskCommand::Show { id } => output(catalog::show_task(path, id).map_err(error)?),
+        TaskCommand::Show { id } => {
+            let task = catalog::show_task(path, id).map_err(error)?;
+            let worked = worked_line(&task);
+            let mut shown = output(task)?;
+            shown.text.push('\n');
+            shown.text.push_str(&worked);
+            Ok(shown)
+        }
         TaskCommand::Update {
             id,
             title,
