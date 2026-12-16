@@ -28,7 +28,7 @@ To choose a version or directory, set the variables before `sh`:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/crisak/shell-modoro/main/install.sh |
-  SHELL_MODORO_VERSION=v0.3.0 SHELL_MODORO_INSTALL_DIR="$HOME/bin" sh
+  SHELL_MODORO_VERSION=v0.3.1 SHELL_MODORO_INSTALL_DIR="$HOME/bin" sh
 ```
 
 To read the script before running it, download it first with
@@ -43,7 +43,7 @@ below use `curl`, `sha256sum`, and `tar`. Set the version to the release you
 want to install.
 
 ```sh
-version=v0.3.0
+version=v0.3.1
 archive="shell-modoro-$version-x86_64-unknown-linux-musl"
 base="https://github.com/crisak/shell-modoro/releases/download/$version"
 work=$(mktemp -d) &&
