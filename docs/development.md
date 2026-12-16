@@ -74,6 +74,16 @@ replacing the task of the whole interval. Statistics add `finished_early` time
 to focus time and report the outcome additively. Schema version 6 adds an index
 for worked focus time, and older binaries reject it.
 
+A task's `focus_seconds` adds the focus that is running or paused to its closed
+worked time: the accumulated time plus, while running, the open segment, capped
+at the interval duration. Breaks, waiting, idle and a focus without a task add
+nothing, and `completed_focus_count` stays completed-only. The addition is a
+pure read of `timer_state` in the same read snapshot as the history, so it never
+completes or advances the timer, and a closing focus is counted once from
+history. `catalog::show_task_at` and `catalog::list_tasks_at` take an explicit
+clock; `show_task` and `list_tasks` use the system clock. Text output prints
+worked time below one minute in seconds, such as `45s`.
+
 Use defaults of 25, 5 and 15 minutes with a long break every four completed foci.
 Reject zero durations and zero cadence. Invalid transitions leave the prior
 state unchanged. The session module commits the transition and its history

@@ -276,6 +276,27 @@ fn raw_elapsed(r: &Row, now: &Clock) -> i64 {
 fn elapsed(r: &Row, now: &Clock) -> i64 {
     raw_elapsed(r, now).min(r.remaining.max(0))
 }
+/// Focus time of the interval that is running or paused now, as `(task_id, elapsed_ms)`.
+/// A pure read of `timer_state`: it never completes or advances the interval. Past its
+/// duration the time is capped at the duration, which is what closing it would record.
+pub(crate) fn live_focus(db: &Connection, now: &Clock) -> Result<Option<(i64, i64)>, Error> {
+    let has_timer: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='timer_state')",
+        [],
+        |r| r.get(0),
+    )?;
+    if !has_timer {
+        return Ok(None);
+    }
+    let r = load(db)?;
+    Ok(match (r.status.as_str(), r.phase.as_deref(), r.task) {
+        ("running" | "paused", Some("focus"), Some(task)) => Some((
+            task,
+            (r.accumulated + elapsed(&r, now)).clamp(0, r.duration),
+        )),
+        _ => None,
+    })
+}
 fn store_state(db: &Connection, s: State, now: &Clock, policy: &str) -> Result<(), Error> {
     match s {
         State::Idle => {
