@@ -9,6 +9,34 @@ they are listed under **Changed** or **Removed** and called out in the entry.
 
 ## [Unreleased]
 
+### Added
+
+- Finish a focus early with `shell-modoro timer finish` or `v` in the TUI. The
+  elapsed time is kept for the task as worked time, but it is not a completed
+  Pomodoro and does not change the long break cadence.
+- Move the rest of a running or paused focus to another task with
+  `shell-modoro timer switch --task-id N` or `s` in the TUI. The time already
+  worked stays with the previous task.
+- Worked time per task. `task show` prints a `Worked:` line, `task show --json`
+  and `task list --json` include `focus_seconds`, and the TUI shows it in the
+  task details and, on terminals of 64 or more columns, in the task list.
+- Statistics report a `finished_early` outcome, and the Estimates report
+  includes `worked_seconds`.
+
+### Changed
+
+- Focus time and the totals by task, project and tag include finished-early
+  time. Completed focus counts do not.
+- The TUI asks before skipping a focus that has worked time. Skip and cancel
+  confirmations say how much time would not count and point to `v`.
+- Reopening a task in the TUI reports the time already logged. The timer panel
+  explains how to move the rest of the focus after you complete the active task.
+- Starting a timer while another interval is active explains whether to switch,
+  finish, resume, skip or cancel.
+- The profile schema is now 6. The first write upgrades a profile, and v0.2.0
+  and earlier cannot open it afterwards. Backups exported by v0.2.0 restore in
+  this version, but v0.2.0 cannot restore a backup with finished-early history.
+
 ## [0.2.0] - 2026-12-16
 
 ### Added
