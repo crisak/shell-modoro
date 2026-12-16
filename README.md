@@ -7,23 +7,48 @@ profile is stored locally in SQLite.
 
 ![Shell Modoro terminal interface showing an active focus interval, tasks, and today's statistics](docs/images/shell-modoro-tui.png)
 
-## Install
+## Install or upgrade
 
-You need Linux, Git, [Rust installed through rustup](https://rustup.rs/), and a
-C compiler and linker. On Debian or Ubuntu, the `build-essential` package
-provides the C tools. The repository pins the Rust toolchain and builds SQLite
-with the application.
+Download the latest release for **x86-64 Linux** from the
+[releases page](https://github.com/crisak/shell-modoro/releases). The binary is
+statically linked with musl and needs no Rust or Git installation. The commands
+below use `curl`, `sha256sum`, and `tar`; replace the example version with the
+release you chose. Inspect the release and its checksum before installing.
 
 ```sh
-git clone https://github.com/crisak/shell-modoro.git
-cd shell-modoro
-cargo install --locked --path .
-shell-modoro --version
+version=v0.1.0
+archive="shell-modoro-$version-x86_64-unknown-linux-musl"
+base="https://github.com/crisak/shell-modoro/releases/download/$version"
+work=$(mktemp -d)
+cd "$work"
+curl -fLO "$base/$archive.tar.gz"
+curl -fLO "$base/SHA256SUMS"
+sha256sum -c SHA256SUMS &&
+  tar -xzf "$archive.tar.gz" &&
+  mkdir -p "$HOME/.local/bin" &&
+  install -m 755 "$archive/shell-modoro" "$HOME/.local/bin/shell-modoro" &&
+  "$HOME/.local/bin/shell-modoro" --version
 ```
 
-If the command is missing after installation, add Cargo's binary directory
-(`$HOME/.cargo/bin` by default) to your `PATH`. To upgrade, run
-`git pull --ff-only` in the checkout, then repeat the install command.
+Add `~/.local/bin` to `PATH` if needed. To upgrade, repeat these steps with the
+new release version; the install command replaces the executable. Keep the
+extracted directory until you have installed the optional skill below, then
+leave and remove the temporary directory with `cd; rm -rf "$work"`.
+
+To remove Shell Modoro, stop the worker and remove any integrations you
+installed before deleting the executable:
+
+```sh
+shell-modoro daemon stop
+# Run each applicable command if you installed that integration:
+shell-modoro integration uninstall systemd
+shell-modoro integration uninstall omarchy
+shell-modoro integration uninstall waybar
+rm -f "$HOME/.local/bin/shell-modoro"
+```
+
+Remove the skill directory you installed if no longer needed. Your profile is
+preserved; delete it separately only if you no longer need its data.
 
 ## Start a focus session
 
@@ -120,9 +145,17 @@ JSON responses include a schema `version`, `data`, and `error`. Check the
 process exit status and read `error.code` to handle a failure. Use the IDs
 returned by commands that create a task, project, or tag.
 
-Copy the [Shell Modoro skill](skills/shell-modoro/) to an agent's skills
-directory to teach it this workflow. Codex can load it from
-`~/.agents/skills/` and Claude Code from `~/.claude/skills/`.
+The release bundle includes an agent skill. After extracting it as shown above,
+install it for either or both tools:
+
+```sh
+# Codex
+mkdir -p "$HOME/.agents/skills/shell-modoro"
+cp "$archive/skills/shell-modoro/SKILL.md" "$HOME/.agents/skills/shell-modoro/"
+# Claude Code
+mkdir -p "$HOME/.claude/skills/shell-modoro"
+cp "$archive/skills/shell-modoro/SKILL.md" "$HOME/.claude/skills/shell-modoro/"
+```
 
 ## Compatibility and contributing
 

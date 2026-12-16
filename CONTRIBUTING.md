@@ -55,3 +55,20 @@ Use title-only Conventional Commits in English, such as
 `feat(timer): add pause transition`. Write an imperative subject of up to 72
 characters. Omit the body, footers and trailers. Keep each commit buildable
 and cover its behavior with the smallest relevant checks.
+
+## Release bundle
+
+On Linux, install `musl-tools` (or a compatible musl C compiler), the
+`x86_64-unknown-linux-musl` Rust target, Python 3, binutils (`readelf`), GNU tar and gzip. Build the
+same bundle as the release workflow from the repository root:
+
+```sh
+rustup target add x86_64-unknown-linux-musl
+./scripts/package-release.sh v0.1.0
+(cd dist && sha256sum -c SHA256SUMS)
+```
+
+The tag argument must exactly match the Cargo package version with a `v`
+prefix. The script builds with the lockfile, checks the packaged CLI using a
+disposable profile, and writes the archive and checksum to `dist/`. Publishing
+is performed by the tag-triggered workflow after the build job succeeds.
