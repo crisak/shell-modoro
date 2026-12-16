@@ -2,7 +2,8 @@
 //! goes through the shared catalog or the [`Runtime`] adapter.
 use super::form::{Form, FormEvent, PRIORITIES, Purpose, STATUSES, task_field as tf};
 use super::runtime::{
-    Action, FocusGroup, Palette, Period, Pref, PrefValue, Runtime, Stats, Status,
+    Action, FocusGroup, Palette, Period, Pref, PrefValue, RunState, Runtime, Stats, Status,
+    TimerView,
 };
 use crate::catalog::{self, Kind, Named, Task, TaskFilter, TaskInput, TaskUpdate};
 use crate::timer::Phase;
@@ -204,6 +205,26 @@ fn nav_target(key: KeyEvent, cur: usize, len: usize) -> Option<usize> {
     })
 }
 
+/// Message for an interval that started by itself between two reads: one
+/// running interval became a running interval of another phase. A user action
+/// in this TUI reads the status right after it succeeds and then sets its own
+/// message, and starting from `Waiting` or `Idle` never matches.
+fn auto_advance_notice(before: &TimerView, now: &TimerView) -> Option<&'static str> {
+    if before.state != RunState::Running || now.state != RunState::Running {
+        return None;
+    }
+    match (before.phase, now.phase?) {
+        (Some(previous), phase) if previous == phase => None,
+        (_, Phase::Focus) if now.task_id.is_none() => {
+            Some("Auto-started focus: no task, s to assign")
+        }
+        (_, Phase::Focus) => Some("Auto-started focus"),
+        (_, Phase::ShortBreak | Phase::LongBreak) => {
+            Some("Auto-started break (auto-advance is on)")
+        }
+    }
+}
+
 fn changed_fields(a: &Task, b: &Task) -> String {
     let mut names = vec![];
     for (name, differs) in [
@@ -276,7 +297,15 @@ impl App {
     }
 
     fn refresh_fast(&mut self) {
+        let before = self.status.as_ref().ok().map(|status| status.timer.clone());
         self.status = self.runtime.status();
+        let advanced = match (&before, &self.status) {
+            (Some(before), Ok(status)) => auto_advance_notice(before, &status.timer),
+            _ => None,
+        };
+        if let Some(text) = advanced {
+            self.info(text);
+        }
         if let Some(palette) = self.runtime.palette() {
             self.palette = palette;
         }
@@ -979,8 +1008,19 @@ impl App {
         let Some(pref) = self.edited.get_mut(index) else {
             return;
         };
+        let mut notice = None;
         match &mut pref.value {
-            PrefValue::Bool(on) => *on = !*on,
+            PrefValue::Bool(on) => {
+                *on = !*on;
+                if pref.key == "auto_advance" {
+                    notice = Some(if *on {
+                        "On: each finished focus or break starts the next one by itself, and an \
+                         automatic focus has no task."
+                    } else {
+                        "Off: each finished focus or break waits for n to start the next one."
+                    });
+                }
+            }
             PrefValue::Number { value, min, max } => {
                 *value = (*value as i64 + delta as i64).clamp(*min as i64, *max as i64) as u32;
             }
@@ -988,6 +1028,9 @@ impl App {
                 let n = options.len().max(1);
                 *selected = (*selected + n).wrapping_add_signed(delta.signum() as isize) % n;
             }
+        }
+        if let Some(text) = notice {
+            self.info(text);
         }
     }
 
