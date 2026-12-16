@@ -152,6 +152,36 @@ pub fn import(profile: &Path, source: &Path) -> Result<PathBuf> {
             insert.execute(params_from_iter(row))?;
         }
     }
+    // Restored snapshots can reference catalog IDs whose rows were deleted.
+    // Reserve those IDs without lowering sequences already used by this profile.
+    for (table, query) in [
+        (
+            "tasks",
+            "SELECT max(id) FROM (SELECT snapshot_task_id AS id FROM sessions UNION ALL SELECT snapshot_task_id FROM timer_state)",
+        ),
+        (
+            "projects",
+            "SELECT max(id) FROM (SELECT snapshot_project_id AS id FROM sessions UNION ALL SELECT snapshot_project_id FROM timer_state)",
+        ),
+        (
+            "tags",
+            "SELECT max(id) FROM (SELECT id FROM session_tags UNION ALL SELECT id FROM timer_tags)",
+        ),
+    ] {
+        let floor: Option<i64> = tx.query_row(query, [], |row| row.get(0))?;
+        if let Some(floor) = floor {
+            let updated = tx.execute(
+                "UPDATE sqlite_sequence SET seq = max(seq, ?2) WHERE name = ?1",
+                rusqlite::params![table, floor],
+            )?;
+            if updated == 0 {
+                tx.execute(
+                    "INSERT INTO sqlite_sequence(name,seq) VALUES(?1,?2)",
+                    rusqlite::params![table, floor],
+                )?;
+            }
+        }
+    }
     let timestamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)?
         .as_nanos();

@@ -306,3 +306,24 @@ fn breakdowns_preserve_start_snapshots_after_catalog_deletion() {
     assert_eq!(b["focus_seconds"], 30);
     assert_eq!(b["by_tag"][0]["completed_focus"], 1);
 }
+
+#[test]
+fn waiting_timer_clears_snapshot_ids() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path();
+    let db = storage::open_writable(p).unwrap();
+    db.execute_batch("INSERT INTO projects(name) VALUES('project'); INSERT INTO tasks(title,project_id) VALUES('task',1);").unwrap();
+    drop(db);
+    session::set_preference(p, "focus_minutes", Some("1")).unwrap();
+    session::command(p, "start", Some(1), &clock(1_000_000, 1000, 1000, "a")).unwrap();
+    session::tick(p, &clock(1_060_000, 61_000, 61_000, "a")).unwrap();
+    let db = storage::open_read_only(p).unwrap();
+    let state: (String, Option<i64>, Option<i64>) = db
+        .query_row(
+            "SELECT status,snapshot_task_id,snapshot_project_id FROM timer_state",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(state, ("waiting".to_string(), None, None));
+}

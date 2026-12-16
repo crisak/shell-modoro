@@ -279,10 +279,10 @@ fn elapsed(r: &Row, now: &Clock) -> i64 {
 fn store_state(db: &Connection, s: State, now: &Clock, policy: &str) -> Result<(), Error> {
     match s {
         State::Idle => {
-            db.execute("UPDATE timer_state SET status='idle',phase=NULL,duration_ms=NULL,remaining_ms=NULL,cadence=NULL,task_id=NULL,task_name=NULL,project_id=NULL,project_name=NULL,started_wall_ms=NULL,segment_wall_ms=NULL,segment_clock_ms=NULL,boot_id=NULL,accumulated_ms=0,interruption=NULL WHERE singleton=1",[])?;
+            db.execute("UPDATE timer_state SET status='idle',phase=NULL,duration_ms=NULL,remaining_ms=NULL,cadence=NULL,task_id=NULL,task_name=NULL,project_id=NULL,project_name=NULL,snapshot_task_id=NULL,snapshot_project_id=NULL,started_wall_ms=NULL,segment_wall_ms=NULL,segment_clock_ms=NULL,boot_id=NULL,accumulated_ms=0,interruption=NULL WHERE singleton=1",[])?;
         }
         State::Waiting { phase } => {
-            db.execute("UPDATE timer_state SET status='waiting',phase=?1,duration_ms=NULL,remaining_ms=NULL,cadence=NULL,task_id=NULL,task_name=NULL,project_id=NULL,project_name=NULL,started_wall_ms=NULL,segment_wall_ms=NULL,segment_clock_ms=NULL,boot_id=NULL,accumulated_ms=0,interruption=NULL WHERE singleton=1",[phase_name(phase)])?;
+            db.execute("UPDATE timer_state SET status='waiting',phase=?1,duration_ms=NULL,remaining_ms=NULL,cadence=NULL,task_id=NULL,task_name=NULL,project_id=NULL,project_name=NULL,snapshot_task_id=NULL,snapshot_project_id=NULL,started_wall_ms=NULL,segment_wall_ms=NULL,segment_clock_ms=NULL,boot_id=NULL,accumulated_ms=0,interruption=NULL WHERE singleton=1",[phase_name(phase)])?;
         }
         State::Running {
             phase,

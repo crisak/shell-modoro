@@ -188,3 +188,75 @@ fn stats_breakdown_option_preserves_json_and_default_text() {
             .success()
     );
 }
+
+#[test]
+fn import_preserves_deleted_snapshot_id_floors_and_clears_inactive_snapshots() {
+    use shell_modoro::storage;
+    let root = tempfile::tempdir().unwrap();
+    let source = root.path().join("source");
+    let dest = root.path().join("dest");
+    let backup_file = root.path().join("snapshot.json");
+    let db = storage::open_writable(&source).unwrap();
+    db.execute_batch("INSERT INTO projects(id,name) VALUES(100,'old project'); INSERT INTO tasks(id,title,project_id) VALUES(200,'old task',100); INSERT INTO tags(id,name) VALUES(300,'old tag'); INSERT INTO task_tags VALUES(200,300);").unwrap();
+    drop(db);
+    let now = session::Clock::system().unwrap();
+    session::command(&source, "start", Some(200), &now).unwrap();
+    session::command(&source, "cancel", None, &now).unwrap();
+    let db = storage::open_read_only(&source).unwrap();
+    let snapshots: (Option<i64>, Option<i64>) = db
+        .query_row(
+            "SELECT snapshot_task_id,snapshot_project_id FROM timer_state",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(snapshots, (None, None));
+    drop(db);
+    let db = storage::open_writable(&source).unwrap();
+    db.execute_batch("DELETE FROM tasks; DELETE FROM projects; DELETE FROM tags;")
+        .unwrap();
+    drop(db);
+    backup::export(&source, &backup_file, false).unwrap();
+    backup::import(&dest, &backup_file).unwrap();
+    let db = storage::open_writable(&dest).unwrap();
+    db.execute_batch("INSERT INTO projects(name) VALUES('new project'); INSERT INTO tasks(title) VALUES('new task'); INSERT INTO tags(name) VALUES('new tag');").unwrap();
+    for (table, floor) in [("projects", 100), ("tasks", 200), ("tags", 300)] {
+        let id: i64 = db
+            .query_row(&format!("SELECT id FROM {table}"), [], |r| r.get(0))
+            .unwrap();
+        assert!(id > floor, "{table} reused snapshot id {id}");
+    }
+}
+
+#[test]
+fn import_reserves_paused_snapshots_and_keeps_higher_destination_sequences() {
+    use shell_modoro::storage;
+    let root = tempfile::tempdir().unwrap();
+    let source = root.path().join("source");
+    let dest = root.path().join("dest");
+    let file = root.path().join("snapshot.json");
+    let db = storage::open_writable(&source).unwrap();
+    db.execute_batch("INSERT INTO projects(id,name) VALUES(100,'project'); INSERT INTO tasks(id,title,project_id) VALUES(200,'task',100); INSERT INTO tags(id,name) VALUES(300,'tag'); INSERT INTO task_tags VALUES(200,300);").unwrap();
+    drop(db);
+    let now = session::Clock::system().unwrap();
+    session::command(&source, "start", Some(200), &now).unwrap();
+    session::command(&source, "pause", None, &now).unwrap();
+    let db = storage::open_writable(&source).unwrap();
+    db.execute_batch("DELETE FROM tasks; DELETE FROM projects; DELETE FROM tags;")
+        .unwrap();
+    drop(db);
+    backup::export(&source, &file, false).unwrap();
+    let db = storage::open_writable(&dest).unwrap();
+    db.execute_batch("INSERT INTO tasks(id,title) VALUES(900,'deleted'); DELETE FROM tasks;")
+        .unwrap();
+    drop(db);
+    backup::import(&dest, &file).unwrap();
+    let db = storage::open_writable(&dest).unwrap();
+    db.execute_batch("INSERT INTO projects(name) VALUES('new project'); INSERT INTO tasks(title) VALUES('new task'); INSERT INTO tags(name) VALUES('new tag');").unwrap();
+    for (table, floor) in [("projects", 100), ("tasks", 900), ("tags", 300)] {
+        let id: i64 = db
+            .query_row(&format!("SELECT id FROM {table}"), [], |r| r.get(0))
+            .unwrap();
+        assert!(id > floor, "{table} reused id {id}");
+    }
+}
