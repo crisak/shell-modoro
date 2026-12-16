@@ -117,14 +117,35 @@ fn empty_reads_validation_and_active_timer() {
         },
     )
     .unwrap();
+    assert_eq!(task.completed_focus_count, 0);
     let db = storage::open_writable(&path).unwrap();
     db.execute(
         "UPDATE timer_state SET task_id=?1, status='paused' WHERE singleton=1",
         [task.id],
     )
     .unwrap();
-    db.execute("INSERT INTO sessions(task_id,phase,outcome,duration_ms,elapsed_ms,started_at_ms,ended_at_ms) VALUES(?1,'focus','completed',60000,60000,0,60000)", [task.id]).unwrap();
+    for (id, phase, outcome) in [
+        (Some(task.id), "focus", "completed"),
+        (Some(task.id), "focus", "canceled"),
+        (Some(task.id), "short_break", "completed"),
+        (None, "focus", "completed"),
+    ] {
+        db.execute(
+            "INSERT INTO sessions(task_id,phase,outcome,duration_ms,elapsed_ms,started_at_ms,ended_at_ms) VALUES(?1,?2,?3,60000,60000,0,60000)",
+            rusqlite::params![id, phase, outcome],
+        ).unwrap();
+    }
     drop(db);
+    assert_eq!(
+        catalog::show_task(&path, task.id)
+            .unwrap()
+            .completed_focus_count,
+        1
+    );
+    assert_eq!(
+        catalog::list_tasks(&path, &TaskFilter::default()).unwrap()[0].completed_focus_count,
+        1
+    );
     assert!(matches!(
         catalog::delete_task(&path, task.id, true),
         Err(catalog::Error::ActiveFocus)
@@ -144,4 +165,85 @@ fn empty_reads_validation_and_active_timer() {
             .unwrap(),
         None
     );
+}
+
+#[test]
+fn validation_and_optimistic_update() {
+    let dir = tempdir().unwrap();
+    for bad in ["", "  ", "bad\nname", "bad\u{1b}name"] {
+        assert!(catalog::add_named(dir.path(), Kind::Project, bad).is_err());
+        assert!(
+            catalog::add_task(
+                dir.path(),
+                TaskInput {
+                    title: bad.into(),
+                    ..Default::default()
+                }
+            )
+            .is_err()
+        );
+    }
+    for bad in [
+        "2023-02-29",
+        "1900-02-29",
+        "0000-01-01",
+        "2024-13-01",
+        "2024-04-31",
+        "2024-1-01",
+        "2024-01-00",
+    ] {
+        assert!(
+            catalog::add_task(
+                dir.path(),
+                TaskInput {
+                    title: "valid".into(),
+                    due_date: Some(bad.into()),
+                    ..Default::default()
+                }
+            )
+            .is_err(),
+            "{bad}"
+        );
+    }
+    let task = catalog::add_task(
+        dir.path(),
+        TaskInput {
+            title: "original".into(),
+            due_date: Some("2000-02-29".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    catalog::update_task(
+        dir.path(),
+        task.id,
+        TaskUpdate {
+            description: Some("new".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(matches!(
+        catalog::update_task_if_unchanged(
+            dir.path(),
+            &task,
+            TaskUpdate {
+                title: Some("lost".into()),
+                ..Default::default()
+            }
+        ),
+        Err(catalog::Error::StaleTask)
+    ));
+    let current = catalog::show_task(dir.path(), task.id).unwrap();
+    assert_eq!(current.title, "original");
+    let updated = catalog::update_task_if_unchanged(
+        dir.path(),
+        &current,
+        TaskUpdate {
+            title: Some("saved".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(updated.title, "saved");
 }

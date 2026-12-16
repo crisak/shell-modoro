@@ -12,6 +12,7 @@ pub enum Error {
     NotFound(&'static str),
     ActiveFocus,
     Confirmation,
+    StaleTask,
 }
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -21,7 +22,11 @@ impl fmt::Display for Error {
             Self::Invalid(s) => write!(f, "{s}"),
             Self::NotFound(s) => write!(f, "{s} not found"),
             Self::ActiveFocus => write!(f, "task has an active focus interval"),
-            Self::Confirmation => write!(f, "deletion requires --yes"),
+            Self::Confirmation => write!(
+                f,
+                "deletion requires --yes; task associations may be removed and history may be detached"
+            ),
+            Self::StaleTask => write!(f, "task changed since it was loaded"),
         }
     }
 }
@@ -53,6 +58,7 @@ pub struct Task {
     pub due_date: Option<String>,
     pub status: String,
     pub priority: String,
+    pub completed_focus_count: i64,
 }
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct TaskInput {
@@ -226,7 +232,15 @@ pub fn delete_named(path: &Path, kind: Kind, id: i64, yes: bool) -> Result<()> {
     Ok(())
 }
 fn get_task(db: &Connection, id: i64) -> Result<Task> {
-    let mut t=db.query_row("SELECT id,title,description,project_id,due_date,status,priority FROM tasks WHERE id=?1",[id],|r|Ok(Task{id:r.get(0)?,title:r.get(1)?,description:r.get(2)?,project_id:r.get(3)?,due_date:r.get(4)?,status:r.get(5)?,priority:r.get(6)?,tags:vec![]})).optional()?.ok_or(Error::NotFound("task"))?;
+    let mut t=db.query_row("SELECT id,title,description,project_id,due_date,status,priority FROM tasks WHERE id=?1",[id],|r|Ok(Task{id:r.get(0)?,title:r.get(1)?,description:r.get(2)?,project_id:r.get(3)?,due_date:r.get(4)?,status:r.get(5)?,priority:r.get(6)?,tags:vec![],completed_focus_count:0})).optional()?.ok_or(Error::NotFound("task"))?;
+    let has_sessions: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='sessions')",
+        [],
+        |r| r.get(0),
+    )?;
+    if has_sessions {
+        t.completed_focus_count = db.query_row("SELECT COUNT(*) FROM sessions WHERE task_id=?1 AND phase='focus' AND outcome='completed'", [id], |r| r.get(0))?;
+    }
     let mut q=db.prepare("SELECT tags.id,tags.name FROM tags JOIN task_tags ON tags.id=task_tags.tag_id WHERE task_tags.task_id=?1 ORDER BY tags.name COLLATE BINARY,tags.id")?;
     t.tags = q
         .query_map([id], |r| {
@@ -317,9 +331,30 @@ pub fn add_task(path: &Path, input: TaskInput) -> Result<Task> {
     Ok(task)
 }
 pub fn update_task(path: &Path, id: i64, update: TaskUpdate) -> Result<Task> {
+    update_task_inner(path, id, update, None)
+}
+
+/// Update only if the editable task snapshot still matches, checked under the write lock.
+pub fn update_task_if_unchanged(path: &Path, expected: &Task, update: TaskUpdate) -> Result<Task> {
+    update_task_inner(path, expected.id, update, Some(expected))
+}
+
+fn update_task_inner(
+    path: &Path,
+    id: i64,
+    update: TaskUpdate,
+    expected: Option<&Task>,
+) -> Result<Task> {
     let mut db = storage::open_writable(path)?;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let old = get_task(&tx, id)?;
+    if let Some(expected) = expected {
+        let mut snapshot = old.clone();
+        snapshot.completed_focus_count = expected.completed_focus_count;
+        if &snapshot != expected {
+            return Err(Error::StaleTask);
+        }
+    }
     let title = match update.title {
         Some(s) => name(&s)?,
         None => old.title,

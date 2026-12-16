@@ -105,11 +105,62 @@ enum NamedCommand {
         yes: bool,
     },
 }
+fn safe_text(value: &str) -> String {
+    value
+        .chars()
+        .map(|c| {
+            if c.is_control() || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}') {
+                '\u{fffd}'
+            } else {
+                c
+            }
+        })
+        .collect()
+}
+fn display_value(value: &serde_json::Value) -> String {
+    match value {
+        serde_json::Value::String(s) => safe_text(s),
+        serde_json::Value::Null => "-".into(),
+        serde_json::Value::Array(items) => items
+            .iter()
+            .map(display_value)
+            .collect::<Vec<_>>()
+            .join(", "),
+        serde_json::Value::Object(fields) => fields
+            .iter()
+            .map(|(key, value)| {
+                format!(
+                    "{}: {}",
+                    safe_text(&key.replace('_', " ")),
+                    display_value(value)
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(" | "),
+        _ => value.to_string(),
+    }
+}
+fn sanitize_value(value: &mut serde_json::Value) {
+    match value {
+        serde_json::Value::String(s) => *s = safe_text(s),
+        serde_json::Value::Array(items) => items.iter_mut().for_each(sanitize_value),
+        serde_json::Value::Object(fields) => fields.values_mut().for_each(sanitize_value),
+        _ => {}
+    }
+}
 fn output<T: Serialize>(value: T) -> CliResult {
-    let data = serde_json::to_value(value)
+    let mut data = serde_json::to_value(value)
         .map_err(|e| CliError::new("serialization_error", e.to_string()))?;
-    let text = serde_json::to_string_pretty(&data)
-        .map_err(|e| CliError::new("serialization_error", e.to_string()))?;
+    sanitize_value(&mut data);
+    let text = match &data {
+        serde_json::Value::Array(items) if items.is_empty() => "No results.".into(),
+        serde_json::Value::Array(items) => items
+            .iter()
+            .map(display_value)
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => display_value(&data),
+    };
     Ok(Output::new(data, text))
 }
 fn error(e: catalog::Error) -> CliError {
@@ -118,9 +169,10 @@ fn error(e: catalog::Error) -> CliError {
         catalog::Error::NotFound(_) => "not_found",
         catalog::Error::ActiveFocus => "active_focus",
         catalog::Error::Confirmation => "confirmation_required",
+        catalog::Error::StaleTask => "stale_task",
         _ => "storage_error",
     };
-    CliError::new(code, e.to_string())
+    CliError::new(code, safe_text(&e.to_string()))
 }
 pub fn task(path: &Path, args: TaskArgs) -> CliResult {
     match args.command {
