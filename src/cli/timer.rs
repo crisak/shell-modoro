@@ -23,6 +23,13 @@ pub enum TimerCommand {
         #[arg(long)]
         task_id: Option<i64>,
     },
+    /// End the running or paused focus early and keep its elapsed time
+    Finish,
+    /// Move the rest of the running or paused focus to another task
+    Switch {
+        #[arg(long)]
+        task_id: i64,
+    },
     Status,
     Pause,
     Resume,
@@ -129,6 +136,8 @@ pub fn timer(path: &Path, args: TimerArgs) -> CliResult {
     let now = Clock::system().map_err(err)?;
     let result = match args.command {
         TimerCommand::Assign { task_id, clear: _ } => session::assign_task(path, task_id, &now),
+        TimerCommand::Switch { task_id } => session::switch(path, task_id, &now),
+        TimerCommand::Finish => session::command(path, "finish", None, &now),
         TimerCommand::Status => session::status(path, &now),
         TimerCommand::Start { task_id } => session::command(path, "start", task_id, &now),
         TimerCommand::Pause => session::command(path, "pause", None, &now),

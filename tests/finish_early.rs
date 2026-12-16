@@ -397,3 +397,46 @@ fn estimates_keep_pomodoro_counts_and_add_worked_time() {
     assert_eq!(json["by_task"][0]["worked_seconds"], 2400);
     assert_eq!(json["total"]["worked_seconds"], 2400);
 }
+
+#[test]
+fn cli_finish_and_switch_use_the_library_use_cases() {
+    let dir = tempfile::tempdir().unwrap();
+    let run = |args: &[&str]| {
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_shell-modoro"))
+            .arg("--data-dir")
+            .arg(dir.path())
+            .arg("--json")
+            .args(args)
+            .output()
+            .unwrap();
+        serde_json::from_slice::<Value>(&output.stdout).unwrap()
+    };
+    for title in ["a", "b"] {
+        run(&["task", "add", title]);
+    }
+    run(&["timer", "start", "--task-id", "1"]);
+    let refused = run(&["timer", "start"]);
+    assert!(
+        refused["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("timer switch --task-id N")
+    );
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    let switched = run(&["timer", "switch", "--task-id", "2"]);
+    assert_eq!(switched["data"]["task_id"], 2);
+    assert_eq!(switched["data"]["status"], "running");
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    let finished = run(&["timer", "finish"]);
+    assert_eq!(finished["data"]["status"], "waiting");
+    assert_eq!(finished["data"]["phase"], "short_break");
+    let rows = run(&["history", "list", "--outcome", "finished_early"]);
+    let tasks: Vec<_> = rows["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["task_id"].clone())
+        .collect();
+    assert_eq!(tasks, [Value::from(2), Value::from(1)]);
+    assert_eq!(run(&["timer", "finish"])["error"]["code"], "timer_error");
+}
