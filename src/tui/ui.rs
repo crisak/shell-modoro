@@ -1,0 +1,731 @@
+//! Rendering. Drawing performs no I/O; it records click targets in `App::hits`.
+use super::app::{App, Confirm, Hits, Modal, Tab};
+use super::form::{Field, Form};
+use super::runtime::{Period, PrefValue, RunState, Stats};
+use crate::timer::Phase;
+use ratatui::{
+    Frame,
+    layout::{Constraint, Layout, Position, Rect},
+    style::{Modifier, Style},
+    text::{Line, Span},
+    widgets::{Block, Clear, List, ListItem, Paragraph, Wrap},
+};
+use std::time::Duration;
+
+pub const MIN_WIDTH: u16 = 40;
+pub const MIN_HEIGHT: u16 = 10;
+const WIDE_WIDTH: u16 = 96;
+const SIDEBAR: u16 = 36;
+const LABEL: u16 = 19;
+
+fn mmss(d: Duration) -> String {
+    let s = d.as_secs();
+    format!("{:02}:{:02}", s / 60, s % 60)
+}
+
+fn hm(d: Duration) -> String {
+    let m = d.as_secs() / 60;
+    if m >= 60 {
+        format!("{}h {:02}m", m / 60, m % 60)
+    } else {
+        format!("{m}m")
+    }
+}
+
+fn phase_name(p: Phase) -> &'static str {
+    match p {
+        Phase::Focus => "Focus",
+        Phase::ShortBreak => "Short break",
+        Phase::LongBreak => "Long break",
+    }
+}
+
+fn centered(area: Rect, width: u16, height: u16) -> Rect {
+    let w = width.min(area.width);
+    let h = height.min(area.height);
+    Rect::new(
+        area.x + (area.width - w) / 2,
+        area.y + (area.height - h) / 2,
+        w,
+        h,
+    )
+}
+
+pub fn draw(app: &mut App, frame: &mut Frame) {
+    let area = frame.area();
+    frame.render_widget(
+        Block::default().style(Style::new().bg(app.palette.background)),
+        area,
+    );
+    app.hits = Hits::default();
+    if area.width < MIN_WIDTH || area.height < MIN_HEIGHT {
+        let text = format!("Terminal too small (need {MIN_WIDTH}x{MIN_HEIGHT}). Press q to quit.");
+        frame.render_widget(Paragraph::new(text).wrap(Wrap { trim: true }), area);
+        return;
+    }
+    let [tabs, body, footer] = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Min(1),
+        Constraint::Length(2),
+    ])
+    .areas(area);
+    draw_tabs(app, frame, tabs);
+    if area.width >= WIDE_WIDTH && area.height >= 16 {
+        let [content, side] =
+            Layout::horizontal([Constraint::Min(40), Constraint::Length(SIDEBAR)]).areas(body);
+        draw_content(app, frame, content);
+        draw_sidebar(app, frame, side);
+    } else {
+        let [strip, content] =
+            Layout::vertical([Constraint::Length(1), Constraint::Min(1)]).areas(body);
+        draw_strip(app, frame, strip);
+        draw_content(app, frame, content);
+    }
+    draw_footer(app, frame, footer);
+    if let Some(Modal::Form(form)) = &app.modal {
+        let (form, accent, error) = (form.clone(), app.palette.accent, app.palette.error);
+        let mut hits = Hits::default();
+        draw_form(&form, frame, area, accent, error, &mut hits);
+        app.hits.fields = hits.fields;
+    } else if matches!(app.modal, Some(Modal::Help)) {
+        draw_help(app, frame, area);
+    }
+    if let Some(confirm) = &app.confirm {
+        app.hits.buttons = draw_confirm(confirm, frame, area, app.palette.accent);
+    }
+}
+
+fn draw_tabs(app: &mut App, frame: &mut Frame, area: Rect) {
+    let mut x = area.x;
+    let mut spans = vec![];
+    for (i, tab) in Tab::ALL.iter().enumerate() {
+        let text = format!(" {} {} ", i + 1, tab.title());
+        let width = text.chars().count() as u16;
+        let style = if *tab == app.tab {
+            Style::new()
+                .fg(app.palette.accent)
+                .add_modifier(Modifier::BOLD | Modifier::REVERSED)
+        } else {
+            Style::new().fg(app.palette.text)
+        };
+        spans.push(Span::styled(text, style));
+        app.hits.tabs.push((
+            Rect::new(x, area.y, width.min(area.right().saturating_sub(x)), 1),
+            *tab,
+        ));
+        x += width;
+    }
+    frame.render_widget(Line::from(spans), area);
+}
+
+fn task_title(app: &App, id: i64) -> String {
+    app.tasks
+        .iter()
+        .find(|t| t.id == id)
+        .map_or_else(|| format!("#{id}"), |t| format!("#{id} {}", t.title))
+}
+
+fn timer_lines(app: &App) -> Vec<Line<'static>> {
+    let muted = Style::new().fg(app.palette.muted);
+    let err = Style::new().fg(app.palette.error);
+    let status = match &app.status {
+        Ok(status) => status,
+        Err(e) => return vec![Line::styled(format!("Unavailable: {e}"), err)],
+    };
+    let t = &status.timer;
+    let phase = t.phase.map_or("", phase_name);
+    let mut lines = match t.state {
+        RunState::Idle => vec![
+            Line::styled("Idle", muted),
+            Line::from("Highlight a task, press s"),
+        ],
+        RunState::Running | RunState::Paused => {
+            let label = if t.state == RunState::Running {
+                "running"
+            } else {
+                "paused"
+            };
+            let elapsed = t.duration.saturating_sub(t.remaining).as_secs_f64();
+            let ratio = if t.duration.is_zero() {
+                0.0
+            } else {
+                (elapsed / t.duration.as_secs_f64()).clamp(0.0, 1.0)
+            };
+            let filled = (ratio * 20.0).round() as usize;
+            vec![
+                Line::styled(
+                    format!("{phase} {label}"),
+                    Style::new()
+                        .fg(app.palette.accent)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Line::from(format!("{}  of {}", mmss(t.remaining), mmss(t.duration))),
+                Line::from(format!(
+                    "[{}{}]",
+                    "#".repeat(filled),
+                    "-".repeat(20 - filled)
+                )),
+            ]
+        }
+        RunState::Waiting => vec![
+            Line::styled(
+                format!("Next: {phase}"),
+                Style::new()
+                    .fg(app.palette.accent)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Line::from("Press n to start it"),
+        ],
+    };
+    if let (Some(id), RunState::Running | RunState::Paused) = (t.task_id, t.state) {
+        lines.push(Line::from(task_title(app, id)));
+    }
+    lines
+}
+
+fn stats_lines(stats: &Result<Stats, String>, error: Style) -> Vec<Line<'static>> {
+    match stats {
+        Ok(s) => vec![
+            Line::from(format!("Focus completed: {}", s.completed_focus)),
+            Line::from(format!("Breaks completed: {}", s.completed_breaks)),
+            Line::from(format!("Focus time: {}", hm(s.focus_time))),
+            Line::from(format!("Canceled: {}  Skipped: {}", s.canceled, s.skipped)),
+        ],
+        Err(e) => vec![Line::styled(format!("Unavailable: {e}"), error)],
+    }
+}
+
+fn worker_line(app: &App) -> Line<'static> {
+    match &app.status {
+        Ok(s) => {
+            let state = if s.worker.running {
+                "running"
+            } else {
+                "stopped"
+            };
+            let style = if s.worker.running {
+                Style::new().fg(app.palette.accent)
+            } else {
+                Style::new().fg(app.palette.error)
+            };
+            Line::from(vec![
+                Span::styled(format!("Worker {state}"), style),
+                Span::raw(if s.worker.detail.is_empty() {
+                    String::new()
+                } else {
+                    format!(" ({})", s.worker.detail)
+                }),
+            ])
+        }
+        Err(e) => Line::styled(
+            format!("Worker unknown: {e}"),
+            Style::new().fg(app.palette.error),
+        ),
+    }
+}
+
+fn draw_sidebar(app: &mut App, frame: &mut Frame, area: Rect) {
+    let show_stats = area.height >= 17;
+    let rows = if show_stats {
+        vec![
+            Constraint::Length(8),
+            Constraint::Length(6),
+            Constraint::Min(3),
+        ]
+    } else {
+        vec![Constraint::Length(8), Constraint::Min(3)]
+    };
+    let areas = Layout::vertical(rows).split(area);
+    let err = Style::new().fg(app.palette.error);
+    frame.render_widget(
+        Paragraph::new(timer_lines(app))
+            .wrap(Wrap { trim: true })
+            .block(Block::bordered().title("Timer")),
+        areas[0],
+    );
+    if show_stats {
+        frame.render_widget(
+            Paragraph::new(stats_lines(&app.stats[0], err))
+                .wrap(Wrap { trim: true })
+                .block(Block::bordered().title("Today")),
+            areas[1],
+        );
+    }
+    frame.render_widget(
+        Paragraph::new(worker_line(app))
+            .wrap(Wrap { trim: true })
+            .block(Block::bordered().title("Worker")),
+        areas[areas.len() - 1],
+    );
+}
+
+fn draw_strip(app: &App, frame: &mut Frame, area: Rect) {
+    let timer = match &app.status {
+        Ok(s) => match (s.timer.state, s.timer.phase) {
+            (RunState::Running | RunState::Paused, Some(p)) => format!(
+                "{} {} {}{}",
+                phase_name(p),
+                mmss(s.timer.remaining),
+                if s.timer.state == RunState::Paused {
+                    "paused "
+                } else {
+                    ""
+                },
+                s.timer
+                    .task_id
+                    .map_or(String::new(), |id| task_title(app, id)),
+            ),
+            (RunState::Waiting, Some(p)) => format!("Next: {} (n)", phase_name(p)),
+            _ => "Idle".into(),
+        },
+        Err(_) => "Timer unavailable".into(),
+    };
+    let worker = match &app.status {
+        Ok(s) if s.worker.running => "worker on",
+        Ok(_) => "worker off",
+        Err(_) => "worker ?",
+    };
+    let today = app.stats[0]
+        .as_ref()
+        .map_or(String::new(), |s| format!(" | today {}", s.completed_focus));
+    let style = Style::new().fg(app.palette.accent);
+    frame.render_widget(
+        Paragraph::new(format!("{timer} | {worker}{today}")).style(style),
+        area,
+    );
+}
+
+fn filter_summary(app: &App) -> String {
+    let mut parts = vec![];
+    if let Some(s) = &app.filter.status {
+        parts.push(s.clone());
+    }
+    if let Some(t) = &app.filter.text {
+        parts.push(format!("\"{t}\""));
+    }
+    if let Some(id) = app.filter.project_id {
+        let name = app
+            .projects
+            .iter()
+            .find(|p| p.id == id)
+            .map_or("?", |p| &p.name);
+        parts.push(format!("project:{name}"));
+    }
+    if let Some(id) = app.filter.tag_id {
+        let name = app
+            .tags
+            .iter()
+            .find(|p| p.id == id)
+            .map_or("?", |p| &p.name);
+        parts.push(format!("tag:{name}"));
+    }
+    if parts.is_empty() {
+        String::new()
+    } else {
+        format!(" [{}]", parts.join(" "))
+    }
+}
+
+fn draw_list(
+    app: &mut App,
+    frame: &mut Frame,
+    area: Rect,
+    tab: Tab,
+    title: String,
+    items: Vec<ListItem<'static>>,
+    empty: &str,
+) {
+    let block = Block::bordered().title(title);
+    let inner = block.inner(area);
+    if items.is_empty() {
+        frame.render_widget(Paragraph::new(empty.to_string()).block(block), area);
+        return;
+    }
+    let list = List::new(items)
+        .block(block)
+        .highlight_symbol("> ")
+        .highlight_style(
+            Style::new()
+                .fg(app.palette.accent)
+                .add_modifier(Modifier::BOLD | Modifier::REVERSED),
+        );
+    let index = Tab::ALL.iter().position(|t| *t == tab).unwrap_or(0);
+    let mut state = std::mem::take(&mut app.lists[index]);
+    frame.render_stateful_widget(list, area, &mut state);
+    app.hits.list = Some((inner, state.offset()));
+    app.lists[index] = state;
+}
+
+fn draw_content(app: &mut App, frame: &mut Frame, area: Rect) {
+    match app.tab {
+        Tab::Tasks => {
+            let (list_area, detail) = if area.height >= 14 {
+                let [a, b] =
+                    Layout::vertical([Constraint::Min(5), Constraint::Length(5)]).areas(area);
+                (a, Some(b))
+            } else {
+                (area, None)
+            };
+            let items = app
+                .tasks
+                .iter()
+                .map(|t| {
+                    let project = t
+                        .project_id
+                        .and_then(|id| app.projects.iter().find(|p| p.id == id))
+                        .map_or(String::new(), |p| format!(" @{}", p.name));
+                    let tags: String = t.tags.iter().map(|g| format!(" #{}", g.name)).collect();
+                    let due = t
+                        .due_date
+                        .as_deref()
+                        .map_or(String::new(), |d| format!(" due {d}"));
+                    let mark = if t.status == "completed" {
+                        "[x]"
+                    } else {
+                        "[ ]"
+                    };
+                    let pri = match t.priority.as_str() {
+                        "high" => "!",
+                        "low" => "-",
+                        _ => " ",
+                    };
+                    ListItem::new(format!(
+                        "{mark} {pri} #{} {}{project}{tags}{due}",
+                        t.id, t.title
+                    ))
+                })
+                .collect();
+            let title = format!("Tasks ({}){}", app.tasks.len(), filter_summary(app));
+            draw_list(
+                app,
+                frame,
+                list_area,
+                Tab::Tasks,
+                title,
+                items,
+                "No tasks. Press a to add one.",
+            );
+            if let Some(detail) = detail {
+                let lines = match app.selected_task() {
+                    Some(t) => vec![
+                        Line::from(format!(
+                            "{} | {} | {}",
+                            t.status,
+                            t.priority,
+                            t.due_date.as_deref().unwrap_or("no due date")
+                        )),
+                        Line::from(if t.description.is_empty() {
+                            "(no description)".to_string()
+                        } else {
+                            t.description.clone()
+                        }),
+                    ],
+                    None => vec![],
+                };
+                frame.render_widget(
+                    Paragraph::new(lines)
+                        .wrap(Wrap { trim: true })
+                        .block(Block::bordered().title("Details")),
+                    detail,
+                );
+            }
+        }
+        Tab::Projects | Tab::Tags => {
+            let (list, name) = if app.tab == Tab::Projects {
+                (&app.projects, "Projects")
+            } else {
+                (&app.tags, "Tags")
+            };
+            let items = list
+                .iter()
+                .map(|n| ListItem::new(format!("#{} {}", n.id, n.name)))
+                .collect();
+            let title = format!("{name} ({})", list.len());
+            let empty = format!("No {}. Press a to add one.", name.to_lowercase());
+            draw_list(app, frame, area, app.tab, title, items, &empty);
+        }
+        Tab::Stats => draw_stats(app, frame, area),
+        Tab::Settings => draw_settings(app, frame, area),
+    }
+}
+
+fn draw_stats(app: &mut App, frame: &mut Frame, area: Rect) {
+    let block = Block::bordered().title("Stats");
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    let mut x = inner.x;
+    let mut spans = vec![];
+    for period in Period::ALL {
+        let text = format!(" {} ", period.label());
+        let width = text.chars().count() as u16;
+        let style = if period == app.period {
+            Style::new()
+                .fg(app.palette.accent)
+                .add_modifier(Modifier::REVERSED)
+        } else {
+            Style::new()
+        };
+        spans.push(Span::styled(text, style));
+        app.hits.periods.push((
+            Rect::new(x, inner.y, width.min(inner.right().saturating_sub(x)), 1),
+            period,
+        ));
+        x += width + 1;
+        spans.push(Span::raw(" "));
+    }
+    let index = Period::ALL
+        .iter()
+        .position(|p| *p == app.period)
+        .unwrap_or(0);
+    let mut lines = vec![Line::from(spans), Line::raw("")];
+    lines.extend(stats_lines(
+        &app.stats[index],
+        Style::new().fg(app.palette.error),
+    ));
+    lines.push(Line::raw(""));
+    lines.push(Line::styled(
+        "d/w/m or left/right changes the period",
+        Style::new().fg(app.palette.muted),
+    ));
+    frame.render_widget(Paragraph::new(lines), inner);
+}
+
+fn draw_settings(app: &mut App, frame: &mut Frame, area: Rect) {
+    let dirty = app.prefs_dirty();
+    let title = if dirty {
+        "Settings (unsaved: w saves, Esc discards)"
+    } else {
+        "Settings"
+    };
+    if let Err(e) = &app.prefs {
+        frame.render_widget(
+            Paragraph::new(format!("Preferences unavailable: {e}"))
+                .style(Style::new().fg(app.palette.error))
+                .wrap(Wrap { trim: true })
+                .block(Block::bordered().title(title)),
+            area,
+        );
+        return;
+    }
+    let saved = app.prefs.clone().unwrap_or_default();
+    let items = app
+        .edited
+        .iter()
+        .enumerate()
+        .map(|(i, p)| {
+            let value = match &p.value {
+                PrefValue::Bool(on) => if *on { "[x] on" } else { "[ ] off" }.to_string(),
+                PrefValue::Number { value, .. } => format!("< {value} >"),
+                PrefValue::Choice { options, selected } => {
+                    format!("< {} >", options.get(*selected).map_or("?", |s| s))
+                }
+            };
+            let changed = if saved.get(i) == Some(p) { "" } else { " *" };
+            ListItem::new(format!("{:<26}{value}{changed}", p.label))
+        })
+        .collect();
+    draw_list(
+        app,
+        frame,
+        area,
+        Tab::Settings,
+        title.into(),
+        items,
+        "No preferences.",
+    );
+}
+
+fn draw_footer(app: &App, frame: &mut Frame, area: Rect) {
+    let (text, style) = if let Some(n) = &app.notice {
+        (
+            n.text.clone(),
+            Style::new().fg(if n.error {
+                app.palette.error
+            } else {
+                app.palette.accent
+            }),
+        )
+    } else if let Some(e) = &app.refresh_error {
+        (e.clone(), Style::new().fg(app.palette.error))
+    } else {
+        (String::new(), Style::new())
+    };
+    let wide = area.width >= 90;
+    let hints = match (app.tab, wide) {
+        (Tab::Tasks, true) => {
+            "a add  e edit  space done  d del  / find  f P T filter  s start  p pause  r resume  n next  S skip  c cancel  ? help  q quit"
+        }
+        (Tab::Tasks, false) => "a add  e edit  s start  p pause  ? help  q quit",
+        (Tab::Projects | Tab::Tags, _) => "a add  e rename  d delete  Esc back  ? help  q quit",
+        (Tab::Stats, _) => "d day  w week  m month  Esc back  ? help  q quit",
+        (Tab::Settings, _) => "arrows change  w save  Esc discard  ? help  q quit",
+    };
+    frame.render_widget(
+        Paragraph::new(vec![
+            Line::styled(text, style),
+            Line::styled(hints, Style::new().fg(app.palette.muted)),
+        ]),
+        area,
+    );
+}
+
+fn draw_form(
+    form: &Form,
+    frame: &mut Frame,
+    area: Rect,
+    accent: ratatui::style::Color,
+    error: ratatui::style::Color,
+    hits: &mut Hits,
+) {
+    let height = form.fields.len() as u16 + 4 + u16::from(form.error.is_some());
+    let popup = centered(area, 66, height);
+    frame.render_widget(Clear, popup);
+    let block = Block::bordered().title(form.title.clone());
+    let inner = block.inner(popup);
+    frame.render_widget(block, popup);
+    let avail = inner.width.saturating_sub(LABEL + 1) as usize;
+    for (i, field) in form.fields.iter().enumerate() {
+        let row = Rect::new(inner.x, inner.y + i as u16, inner.width, 1);
+        if row.bottom() > inner.bottom() {
+            break;
+        }
+        hits.fields.push((row, i));
+        let focused = i == form.focus;
+        let label_style = if focused {
+            Style::new().fg(accent).add_modifier(Modifier::BOLD)
+        } else {
+            Style::new()
+        };
+        let mut spans = vec![Span::styled(
+            format!("{:<width$}", field.label(), width = LABEL as usize),
+            label_style,
+        )];
+        match field {
+            Field::Text { value, cursor, .. } => {
+                let start = (*cursor + 1).saturating_sub(avail.max(1));
+                let shown: String = value.chars().skip(start).take(avail).collect();
+                spans.push(Span::raw(shown));
+                if focused {
+                    let x = inner.x + LABEL + (*cursor - start) as u16;
+                    frame.set_cursor_position(Position::new(x.min(inner.right() - 1), row.y));
+                }
+            }
+            Field::Choice {
+                options, selected, ..
+            } => {
+                spans.push(Span::raw(format!("< {} >", options[*selected])));
+            }
+            Field::Multi {
+                options,
+                checked,
+                cursor,
+                ..
+            } => {
+                if options.is_empty() {
+                    spans.push(Span::raw("(no tags)"));
+                }
+                // Scroll so the cursor item stays visible.
+                let widths: Vec<usize> = options.iter().map(|o| o.chars().count() + 5).collect();
+                let mut first = *cursor;
+                let mut used = widths.get(*cursor).copied().unwrap_or(0);
+                while first > 0 && used + widths[first - 1] <= avail {
+                    first -= 1;
+                    used += widths[first];
+                }
+                for (j, option) in options.iter().enumerate().skip(first) {
+                    let style = if focused && j == *cursor {
+                        Style::new().add_modifier(Modifier::REVERSED)
+                    } else {
+                        Style::new()
+                    };
+                    spans.push(Span::styled(
+                        format!("[{}]{} ", if checked[j] { 'x' } else { ' ' }, option),
+                        style,
+                    ));
+                }
+            }
+        }
+        frame.render_widget(Line::from(spans), row);
+    }
+    let mut y = inner.y + form.fields.len() as u16;
+    if let Some(message) = &form.error {
+        let r = Rect::new(inner.x, y, inner.width, 1);
+        frame.render_widget(
+            Paragraph::new(message.clone()).style(Style::new().fg(error)),
+            r,
+        );
+        y += 1;
+    }
+    if y < inner.bottom() {
+        let hint = "Tab next  Ctrl+S save  Esc cancel";
+        frame.render_widget(
+            Line::styled(hint, Style::new().add_modifier(Modifier::DIM)),
+            Rect::new(inner.x, inner.bottom() - 1, inner.width, 1),
+        );
+    }
+}
+
+fn draw_confirm(
+    confirm: &Confirm,
+    frame: &mut Frame,
+    area: Rect,
+    accent: ratatui::style::Color,
+) -> Vec<(Rect, bool)> {
+    let width = (confirm.text.chars().count() as u16 + 4).max(30);
+    let popup = centered(area, width, 5);
+    frame.render_widget(Clear, popup);
+    let block = Block::bordered().title("Confirm");
+    let inner = block.inner(popup);
+    frame.render_widget(block, popup);
+    frame.render_widget(
+        Paragraph::new(confirm.text.clone()).wrap(Wrap { trim: true }),
+        Rect::new(
+            inner.x,
+            inner.y,
+            inner.width,
+            inner.height.saturating_sub(1),
+        ),
+    );
+    let y = inner.bottom() - 1;
+    let yes = Rect::new(inner.x + 1, y, 7, 1);
+    let no = Rect::new(inner.x + 10, y, 6, 1);
+    let style = |on: bool| {
+        if on {
+            Style::new()
+                .fg(accent)
+                .add_modifier(Modifier::REVERSED | Modifier::BOLD)
+        } else {
+            Style::new()
+        }
+    };
+    frame.render_widget(Line::styled("[ Yes ]", style(confirm.yes)), yes);
+    frame.render_widget(Line::styled("[ No ]", style(!confirm.yes)), no);
+    vec![(yes, true), (no, false)]
+}
+
+fn draw_help(app: &App, frame: &mut Frame, area: Rect) {
+    let lines = [
+        "Move: arrows or j/k, g/G first/last, PageUp/PageDown",
+        "Tabs: Tab/Shift+Tab or 1-5, click a tab",
+        "Esc: close a dialog, clear filters, or go back",
+        "",
+        "Tasks:  a add  e/Enter edit  space/x done  d delete",
+        "        / text filter  f status filter  P project  T tag",
+        "        s start  n next  p pause  r resume  S skip  c cancel",
+        "        E export backup  I import backup",
+        "Projects, Tags: a add  e rename  d delete",
+        "Stats: d day  w week  m month",
+        "Settings: left/right or space change  +/- by 5  w save",
+        "Forms: Tab next field  Ctrl+S save  Esc cancel",
+        "Mouse: click selects, double click opens, wheel scrolls",
+        "Ctrl+C or q quits; the timer keeps running.",
+    ];
+    let popup = centered(area, 72, lines.len() as u16 + 2);
+    frame.render_widget(Clear, popup);
+    frame.render_widget(
+        Paragraph::new(lines.join("\n"))
+            .style(Style::new().fg(app.palette.text))
+            .block(Block::bordered().title("Help (any key closes)")),
+        popup,
+    );
+}

@@ -1,4 +1,5 @@
 use std::ffi::OsStr;
+use std::io::IsTerminal;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -8,7 +9,7 @@ use shell_modoro::profile;
 mod cli;
 
 #[derive(Parser)]
-#[command(version, about, arg_required_else_help = true)]
+#[command(version, about)]
 struct Cli {
     /// Print structured JSON.
     #[arg(long, global = true)]
@@ -19,7 +20,7 @@ struct Cli {
     data_dir: Option<PathBuf>,
 
     #[command(subcommand)]
-    command: Command,
+    command: Option<Command>,
 }
 
 #[derive(Subcommand)]
@@ -46,6 +47,8 @@ enum Command {
     Daemon(cli::daemon::DaemonArgs),
     /// Inspect, install or remove a desktop integration.
     Integration(cli::integration::IntegrationArgs),
+    /// Open the keyboard-driven terminal interface.
+    Tui,
 }
 
 fn main() -> ExitCode {
@@ -79,7 +82,26 @@ fn main() -> ExitCode {
             );
         }
     };
-    let result = match cli.command {
+    let command = match cli.command {
+        Some(command) => command,
+        None if !cli.json && std::io::stdin().is_terminal() && std::io::stdout().is_terminal() => {
+            Command::Tui
+        }
+        None if cli.json => {
+            return cli::print(
+                true,
+                Err(cli::CliError::arguments(
+                    "Use --help to list the available commands.",
+                )),
+            );
+        }
+        None => {
+            use clap::CommandFactory;
+            let _ = Cli::command().print_help();
+            return ExitCode::SUCCESS;
+        }
+    };
+    let result = match command {
         Command::Doctor => cli::doctor(&path),
         Command::Task(args) => cli::catalog::task(&path, args),
         Command::Project(args) => cli::catalog::project(&path, args),
@@ -107,6 +129,25 @@ fn main() -> ExitCode {
         Command::Data(args) => cli::data::data(&path, args),
         Command::Daemon(args) => cli::daemon::daemon(&path, cli.data_dir.is_none(), args),
         Command::Integration(args) => cli::integration::integration(&path, args),
+        Command::Tui => {
+            if cli.json || !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
+                Err(cli::CliError::new(
+                    "terminal_required",
+                    "Run tui in an interactive terminal without --json.",
+                ))
+            } else {
+                if let Err(error) = cli::daemon::start(&path, cli.data_dir.is_none()) {
+                    eprintln!("Worker could not start: {}", error.message);
+                }
+                match shell_modoro::tui::run(&path) {
+                    Ok(shell_modoro::tui::Exit::Quit) => return ExitCode::SUCCESS,
+                    Ok(shell_modoro::tui::Exit::Signal(signal)) => {
+                        return ExitCode::from((128 + signal) as u8);
+                    }
+                    Err(error) => Err(cli::CliError::new("terminal_error", error.to_string())),
+                }
+            }
+        }
     };
     cli::print(cli.json, result)
 }

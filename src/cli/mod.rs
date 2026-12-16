@@ -2,7 +2,13 @@ use std::path::Path;
 use std::process::ExitCode;
 
 use serde_json::{Value, json};
-use shell_modoro::storage;
+use shell_modoro::{
+    desktop::{
+        DesktopEnv,
+        notify::{Notifier, SoundPlayer},
+    },
+    runtime, service, storage,
+};
 
 pub mod catalog;
 pub mod daemon;
@@ -87,16 +93,49 @@ pub fn doctor(profile: &Path) -> CliResult {
     let database = storage::database_path(profile);
     let version = env!("CARGO_PKG_VERSION");
     let sqlite_version = storage::sqlite_version();
+    let schema_version = if database.try_exists().map_err(diagnostic_error)? {
+        Some(storage::schema_version(profile).map_err(diagnostic_error)?)
+    } else {
+        None
+    };
+    let worker_running = runtime::is_running(profile).map_err(diagnostic_error)?;
+    let desktop = DesktopEnv::from_process();
+    let notifier = desktop.as_ref().and_then(Notifier::detect);
+    let player = desktop.as_ref().and_then(SoundPlayer::detect);
+    let systemd_available = service::status().is_ok_and(|status| status.available);
     Ok(Output::new(
         json!({
             "application_version": version,
             "sqlite_version": sqlite_version,
             "data_dir": path,
             "database_path": database,
+            "schema_version": schema_version,
+            "supported_schema_version": storage::SCHEMA_VERSION,
+            "worker_running": worker_running,
+            "systemd_user_available": systemd_available,
+            "notification_sender": notifier.as_ref().map(|sender| sender.program()),
+            "sound_player": player.as_ref().map(|player| player.program()),
         }),
         format!(
-            "Shell Modoro {version}\nData directory: {path}\nDatabase: {}\nSQLite: {sqlite_version}",
-            database.display()
+            "Shell Modoro {version}\nData directory: {path}\nDatabase: {}\nSQLite: {sqlite_version}\nSchema: {} (supported: {})\nWorker running: {worker_running}\nUser systemd available: {systemd_available}\nNotification sender: {}\nSound player: {}",
+            database.display(),
+            schema_version.map_or_else(
+                || "profile has no database".into(),
+                |version| version.to_string()
+            ),
+            storage::SCHEMA_VERSION,
+            notifier.as_ref().map_or_else(
+                || "unavailable".into(),
+                |sender| sender.program().display().to_string()
+            ),
+            player.as_ref().map_or_else(
+                || "unavailable".into(),
+                |player| player.program().display().to_string()
+            ),
         ),
     ))
+}
+
+fn diagnostic_error(error: impl std::fmt::Display) -> CliError {
+    CliError::new("diagnostics_error", error.to_string())
 }

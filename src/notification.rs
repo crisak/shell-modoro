@@ -1,51 +1,39 @@
 use std::io::{self, Write};
-use std::process::{Command, Stdio};
-use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+
+use crate::desktop::{
+    DesktopEnv,
+    notify::{Notifier, SoundPlayer},
+};
 
 pub fn desktop(title: &str) -> io::Result<()> {
-    run(Command::new("notify-send").args(["--app-name=Shell Modoro", "--", title]))
+    let env = DesktopEnv::from_process()
+        .ok_or_else(|| io::Error::other("Desktop environment unavailable."))?;
+    let sender = Notifier::detect(&env).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::NotFound,
+            "No notification sender is installed.",
+        )
+    })?;
+    sender
+        .send(title, "", Duration::from_secs(3))
+        .map_err(io::Error::other)
 }
 
 pub fn sound() -> io::Result<()> {
     let mut file = tempfile::Builder::new().suffix(".wav").tempfile()?;
     file.write_all(&chime())?;
-    for player in ["pw-play", "paplay", "aplay"] {
-        match run(Command::new(player).arg(file.path())) {
-            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-            result => return result,
-        }
-    }
-    Err(io::Error::new(
-        io::ErrorKind::NotFound,
-        "No supported audio player is installed.",
-    ))
-}
-
-fn run(command: &mut Command) -> io::Result<()> {
-    let label = command.get_program().to_string_lossy().into_owned();
-    let mut child = command
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()?;
-    let deadline = Instant::now() + Duration::from_secs(3);
-    while Instant::now() < deadline {
-        if let Some(status) = child.try_wait()? {
-            return if status.success() {
-                Ok(())
-            } else {
-                Err(io::Error::other(format!("{label} exited with {status}.")))
-            };
-        }
-        thread::sleep(Duration::from_millis(30));
-    }
-    let _ = child.kill();
-    let _ = child.wait();
-    Err(io::Error::new(
-        io::ErrorKind::TimedOut,
-        format!("{label} timed out."),
-    ))
+    let env = DesktopEnv::from_process()
+        .ok_or_else(|| io::Error::other("Desktop environment unavailable."))?;
+    let player = SoundPlayer::detect(&env).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::NotFound,
+            "No supported audio player is installed.",
+        )
+    })?;
+    player
+        .play(&file.path().canonicalize()?, Duration::from_secs(3))
+        .map_err(io::Error::other)
 }
 
 fn chime() -> Vec<u8> {

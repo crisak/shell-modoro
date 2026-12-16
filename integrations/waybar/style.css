@@ -1,0 +1,28 @@
+/* Shell Modoro state colors. Override the @define-color values to match your theme.
+   Each state is also told apart by its glyph, never by color alone. */
+@define-color shell_modoro_focus #e5534b;
+@define-color shell_modoro_break #4f8cff;
+@define-color shell_modoro_paused #e0a030;
+@define-color shell_modoro_inactive #7a7f8a;
+
+#custom-shell-modoro {
+  padding: 0 8px;
+}
+
+#custom-shell-modoro.focus {
+  color: @shell_modoro_focus;
+}
+
+#custom-shell-modoro.break {
+  color: @shell_modoro_break;
+}
+
+#custom-shell-modoro.paused {
+  color: @shell_modoro_paused;
+}
+
+#custom-shell-modoro.inactive,
+#custom-shell-modoro.unavailable {
+  color: @shell_modoro_inactive;
+  opacity: 0.6;
+}

@@ -1,5 +1,6 @@
 pub mod backup;
 pub mod catalog;
+pub mod desktop;
 pub mod notification;
 pub mod profile;
 pub mod runtime;
@@ -7,3 +8,5 @@ pub mod service;
 pub mod session;
 pub mod storage;
 pub mod timer;
+pub mod tui;
+mod tui_bridge;

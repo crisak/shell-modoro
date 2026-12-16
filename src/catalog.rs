@@ -78,6 +78,7 @@ pub struct TaskUpdate {
     pub tag_ids: Option<Vec<i64>>,
     pub due_date: Option<Option<String>>,
     pub priority: Option<String>,
+    pub status: Option<String>,
 }
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct TaskFilter {
@@ -366,12 +367,14 @@ fn update_task_inner(
         .unwrap_or_else(|| old.tags.iter().map(|t| t.id).collect());
     let due = update.due_date.unwrap_or(old.due_date);
     let p = update.priority.unwrap_or(old.priority);
+    let task_status = update.status.unwrap_or(old.status);
     priority(&p)?;
+    status(&task_status)?;
     if let Some(d) = &due {
         date(d)?
     }
     validate_refs(&tx, project, &tags)?;
-    tx.execute("UPDATE tasks SET title=?1,description=?2,project_id=?3,due_date=?4,priority=?5 WHERE id=?6",params![title,description,project,due,p,id])?;
+    tx.execute("UPDATE tasks SET title=?1,description=?2,project_id=?3,due_date=?4,priority=?5,status=?6 WHERE id=?7",params![title,description,project,due,p,task_status,id])?;
     set_tags(&tx, id, &tags)?;
     let task = get_task(&tx, id)?;
     tx.commit()?;

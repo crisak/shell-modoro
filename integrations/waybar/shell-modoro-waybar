@@ -1,0 +1,55 @@
+#!/usr/bin/env bash
+# Prints one Waybar JSON object describing the Shell Modoro timer.
+#
+# The command is fixed and runs without a shell-interpolated argument. Its output
+# is untrusted: jq only lets known words and bounded integers through, so no text
+# from the process can reach the bar or its tooltip. Anything else, including a
+# missing or slow shell-modoro, prints the "unavailable" state and exits 0.
+
+set -u
+
+# Bound the wait and the amount read.
+raw=$(timeout 3 shell-modoro timer status --json 2>/dev/null | head -c 4097)
+
+exec jq -cn --arg raw "$raw" \
+  --arg g_off $'\U000F051E' \
+  --arg g_focus $'\U000F051F' \
+  --arg g_break $'\U000F0176' \
+  --arg g_paused $'\U000F03E4' '
+def clock: (. / 60 | floor) as $m | (. % 60) as $r
+  | "\(if $m < 10 then "0" else "" end)\($m):\(if $r < 10 then "0" else "" end)\($r)";
+def whole($min; $max): type == "number" and . == floor and . >= $min and . <= $max;
+def out($class; $icon; $time; $tip):
+  {text: (if $time == "" then $icon else "\($icon) \($time)" end), tooltip: $tip, class: $class, alt: $class};
+
+($raw | if length > 4096 then null else (try fromjson catch null) end) as $e
+| (if ($e | type) == "object" and ($e.error == null) and (($e.data | type) == "object")
+   then $e.data else null end) as $d
+| ($d.status // null) as $status
+| ($d.phase // null) as $phase
+| (($d.remaining_seconds // 0) | if whole(0; 359999) then . else null end) as $secs
+| (($d.task_id // null) | if whole(1; 9007199254740991) then . else null end) as $task
+| if $d != null and $d.bar_enabled == false
+  then {text: "", tooltip: "", class: "disabled"}
+  elif $d == null or $secs == null
+    or (["idle", "running", "paused", "waiting"] | any(. == $status) | not)
+    or ($phase != null and (["focus", "short_break", "long_break"] | any(. == $phase) | not))
+    or (($status == "running" or $status == "paused") and $phase == null)
+  then out("unavailable"; $g_off; ""; "Shell Modoro: status unavailable")
+  else
+    ($secs | clock) as $left
+    | ({"focus": "Focus", "short_break": "Short break", "long_break": "Long break"}[$phase // ""]) as $name
+    | (if $task == null then "" else " (task \($task))" end) as $suffix
+    | if $status == "running" then
+        out(if $phase == "focus" then "focus" else "break" end;
+            if $phase == "focus" then $g_focus else $g_break end;
+            $left; "\($name): \($left) left\($suffix)")
+      elif $status == "paused" then
+        out("paused"; $g_paused; $left; "\($name) paused: \($left) left\($suffix)")
+      elif $status == "waiting" then
+        out("inactive"; $g_off; ""; "Shell Modoro: next interval is ready")
+      else
+        out("inactive"; $g_off; ""; "Shell Modoro: no interval running")
+      end
+  end
+'

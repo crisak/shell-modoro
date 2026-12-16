@@ -1,0 +1,17 @@
+{
+  "schemaVersion": 1,
+  "id": "shellmodoro.timer",
+  "name": "Shell Modoro",
+  "version": "0.1.0",
+  "author": "Shell Modoro",
+  "description": "Pomodoro timer status and remaining time in the bar",
+  "kinds": ["bar-widget"],
+  "entryPoints": { "barWidget": "BarWidget.qml" },
+  "barWidget": {
+    "displayName": "Shell Modoro",
+    "description": "Pomodoro timer status and remaining time",
+    "category": "Productivity",
+    "allowMultiple": false,
+    "defaultSection": "right"
+  }
+}

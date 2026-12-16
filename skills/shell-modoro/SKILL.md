@@ -26,6 +26,18 @@ and check whether the original mutation succeeded.
 
 Use the timer help to discover controls, query status before starting or
 changing a timer, and use the returned task ID to attach a focus session.
+For example, with an existing pending task:
+
+```sh
+shell-modoro timer status --json
+shell-modoro timer start --task-id 1 --json
+shell-modoro timer pause --json
+shell-modoro timer resume --json
+shell-modoro stats day --json
+shell-modoro config set focus_minutes 30 --json
+```
+
+The duration change applies to the next interval.
 When a state conflict occurs, get the latest state and decide from that
 response. Cancel stops the current interval. Skip marks it omitted and
 proposes the next phase. Neither action counts as a completed focus.

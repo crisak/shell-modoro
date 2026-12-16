@@ -1,0 +1,24 @@
+// Shell Modoro module for Waybar. Nothing here changes your Waybar setup until you
+// opt in, in your own config:
+//
+//   1. Add this file to the bar with "include":
+//        "include": ["~/.config/shell-modoro/waybar/config.jsonc"],
+//   2. Add "custom/shell-modoro" to one of your modules-left, modules-center or
+//      modules-right lists.
+//   3. Import style.css from your style.css:
+//        @import "shell-modoro/waybar/style.css";
+//
+// The path in "exec" assumes the default config directory. Change it if you
+// install somewhere else, then restart Waybar.
+{
+  "custom/shell-modoro": {
+    "exec": "$HOME/.config/shell-modoro/waybar/shell-modoro-waybar",
+    "return-type": "json",
+    "interval": 5,
+    "escape": true,
+    "tooltip": true,
+    // A fixed command that opens the TUI in your terminal. On Omarchy, you can use
+    // "omarchy-launch-tui shell-modoro tui" instead.
+    "on-click": "xdg-terminal-exec shell-modoro tui"
+  }
+}

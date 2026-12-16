@@ -117,12 +117,24 @@ pub fn import(profile: &Path, source: &Path) -> Result<PathBuf> {
     let recovery = snapshot(&tx)?;
     tx.execute("DELETE FROM notifications", [])?;
     for table in TABLES.iter().rev() {
-        tx.execute(&format!("DELETE FROM {}", table.name), [])?;
+        if table.name == "preferences" {
+            tx.execute(
+                "DELETE FROM preferences WHERE key <> 'autostart' AND NOT (key = 'theme' AND value LIKE '/%')",
+                [],
+            )?;
+        } else {
+            tx.execute(&format!("DELETE FROM {}", table.name), [])?;
+        }
     }
     for (table, values) in TABLES.iter().zip(rows) {
         let placeholders = vec!["?"; table.columns.split(',').count()].join(",");
+        let verb = if table.name == "preferences" {
+            "INSERT OR REPLACE"
+        } else {
+            "INSERT"
+        };
         let sql = format!(
-            "INSERT INTO {} ({}) VALUES ({})",
+            "{verb} INTO {} ({}) VALUES ({})",
             table.name, table.columns, placeholders
         );
         let mut insert = tx.prepare(&sql)?;

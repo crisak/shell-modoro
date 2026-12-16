@@ -124,6 +124,13 @@ pub fn open_read_only(data_dir: &Path) -> Result<Connection, StorageError> {
     Ok(connection)
 }
 
+pub fn schema_version(data_dir: &Path) -> Result<i64, StorageError> {
+    let db =
+        Connection::open_with_flags(database_path(data_dir), OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    configure(&db)?;
+    Ok(db.pragma_query_value(None, "user_version", |row| row.get(0))?)
+}
+
 fn configure(connection: &Connection) -> Result<(), StorageError> {
     connection.busy_timeout(BUSY_TIMEOUT)?;
     connection.pragma_update(None, "foreign_keys", true)?;

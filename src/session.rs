@@ -151,6 +151,35 @@ pub fn reset_preferences(path: &Path) -> Result<(), Error> {
     tx.commit()?;
     Ok(())
 }
+
+pub fn update_preferences(
+    path: &Path,
+    original: &BTreeMap<String, String>,
+    changes: &BTreeMap<String, String>,
+) -> Result<(), Error> {
+    for (key, value) in changes {
+        validate_preference(key, value)?;
+    }
+    let mut db = storage::open_writable(path)?;
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let current = preferences_db(&tx)?;
+    if changes
+        .keys()
+        .any(|key| current.get(key) != original.get(key))
+    {
+        return Err(Error(
+            "Preferences changed in another process. Reload them before editing.".into(),
+        ));
+    }
+    for (key, value) in changes {
+        tx.execute(
+            "INSERT INTO preferences(key,value) VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            params![key, value],
+        )?;
+    }
+    tx.commit()?;
+    Ok(())
+}
 fn settings(p: &BTreeMap<String, String>) -> Result<Settings, Error> {
     let n = |k: &str| -> Result<u32, Error> {
         p[k].parse()
@@ -483,11 +512,18 @@ pub fn next_wakeup(path: &Path, now: &Clock) -> Result<Option<Duration>, Error> 
 }
 pub fn status(path: &Path, now: &Clock) -> Result<Value, Error> {
     if !storage::database_path(path).exists() {
-        return Ok(json!({"status":"idle","phase":null,"remaining_seconds":0,"task_id":null}));
+        return Ok(
+            json!({"status":"idle","phase":null,"remaining_seconds":0,"duration_seconds":0,"task_id":null,"bar_enabled":true}),
+        );
     }
     let db = storage::open_read_only(path)?;
     let r = load(&db)?;
     let left = (r.remaining - elapsed(&r, now)).max(0);
+    let bar_enabled: bool = db.query_row(
+        "SELECT COALESCE((SELECT value FROM preferences WHERE key='bar'),'true') = 'true'",
+        [],
+        |row| row.get(0),
+    )?;
     let projected_status = if r.status == "running"
         && r.policy.as_deref() == Some("pause")
         && r.boot.as_deref() != Some(now.boot_id.as_str())
@@ -497,7 +533,7 @@ pub fn status(path: &Path, now: &Clock) -> Result<Value, Error> {
         &r.status
     };
     Ok(
-        json!({"status":projected_status,"phase":r.phase,"remaining_seconds":(left+999)/1000,"task_id":r.task}),
+        json!({"status":projected_status,"phase":r.phase,"remaining_seconds":(left+999)/1000,"duration_seconds":r.duration/1000,"task_id":r.task,"bar_enabled":bar_enabled}),
     )
 }
 
@@ -615,29 +651,42 @@ pub fn metrics(
     }
     .ok_or_else(|| Error("date out of range".into()))?;
     let boundary = |d: chrono::NaiveDate| -> Result<i64, Error> {
-        let t = d
+        let midnight = d
             .and_hms_opt(0, 0, 0)
             .ok_or_else(|| Error("invalid date".into()))?;
-        Local
-            .from_local_datetime(&t)
-            .earliest()
-            .map(|x| x.timestamp_millis())
-            .ok_or_else(|| Error("local midnight does not exist".into()))
+        for minute in 0..=2880 {
+            let Some(time) = midnight.checked_add_signed(Days::minutes(minute)) else {
+                break;
+            };
+            if let Some(time) = Local.from_local_datetime(&time).earliest() {
+                return Ok(time.timestamp_millis());
+            }
+        }
+        Err(Error("No local time exists near this date.".into()))
     };
     let (from, to) = (boundary(start)?, boundary(end)?);
     if !storage::database_path(path).exists() {
         return Ok(
-            json!({"period":period,"start_date":start.to_string(),"end_date_exclusive":end.to_string(),"completed_focus":0,"focus_seconds":0,"outcomes":{"completed":0,"canceled":0,"skipped":0}}),
+            json!({"period":period,"start_date":start.to_string(),"end_date_exclusive":end.to_string(),"completed_focus":0,"completed_breaks":0,"focus_seconds":0,"outcomes":{"completed":0,"canceled":0,"skipped":0},"by_task":[],"by_project":[]}),
         );
     }
     let db = storage::open_read_only(path)?;
-    let mut q=db.prepare("SELECT id,phase,outcome,ended_at_ms FROM sessions WHERE (?1 IS NULL OR task_id=?1) AND (?2 IS NULL OR project_id=?2) AND (?3 IS NULL OR phase=?3) AND (?4 IS NULL OR outcome=?4)")?;
+    let mut q = db.prepare(
+        "SELECT id,phase,outcome,ended_at_ms,task_id,task_name,project_id,project_name
+         FROM sessions WHERE (?1 IS NULL OR task_id=?1) AND (?2 IS NULL OR project_id=?2)
+         AND (?3 IS NULL OR phase=?3) AND (?4 IS NULL OR outcome=?4)
+         AND (ended_at_ms >= ?5 AND ended_at_ms < ?6 OR
+              EXISTS (SELECT 1 FROM session_segments
+                      WHERE session_id=sessions.id AND ended_at_ms>?5 AND started_at_ms<?6))",
+    )?;
     let rows = q.query_map(
         params![
             filter.task_id,
             filter.project_id,
             filter.phase,
-            filter.outcome
+            filter.outcome,
+            from,
+            to
         ],
         |r| {
             Ok((
@@ -645,13 +694,23 @@ pub fn metrics(
                 r.get::<_, String>(1)?,
                 r.get::<_, String>(2)?,
                 r.get::<_, i64>(3)?,
+                r.get::<_, Option<i64>>(4)?,
+                r.get::<_, Option<String>>(5)?,
+                r.get::<_, Option<i64>>(6)?,
+                r.get::<_, Option<String>>(7)?,
             ))
         },
     )?;
+    let mut breakdown_by_task = BTreeMap::new();
+    let mut breakdown_by_project = BTreeMap::new();
+    let mut segments = db.prepare_cached(
+        "SELECT started_at_ms,ended_at_ms FROM session_segments WHERE session_id=?1 AND ended_at_ms>?2 AND started_at_ms<?3",
+    )?;
     let (mut completed, mut canceled, mut skipped, mut focus, mut millis) = (0, 0, 0, 0, 0_i64);
     for row in rows {
-        let (id, phase, outcome, ended) = row?;
-        if ended >= from && ended < to {
+        let (id, phase, outcome, ended, task, task_name, project, project_name) = row?;
+        let finished_in_period = (from..to).contains(&ended);
+        if finished_in_period {
             match outcome.as_str() {
                 "completed" => {
                     completed += 1;
@@ -665,16 +724,30 @@ pub fn metrics(
             }
         }
         if phase == "focus" && outcome == "completed" {
-            let mut seg=db.prepare("SELECT started_at_ms,ended_at_ms FROM session_segments WHERE session_id=?1 AND ended_at_ms>?2 AND started_at_ms<?3")?;
-            for pair in seg.query_map(params![id, from, to], |r| {
+            let mut time_in_period = 0_i64;
+            for pair in segments.query_map(params![id, from, to], |r| {
                 Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
             })? {
                 let (a, b) = pair?;
-                millis += (b.min(to) - a.max(from)).max(0);
+                time_in_period += (b.min(to) - a.max(from)).max(0);
+            }
+            millis += time_in_period;
+            for (groups, key, name) in [
+                (&mut breakdown_by_task, task, task_name),
+                (&mut breakdown_by_project, project, project_name),
+            ] {
+                let entry = groups.entry((key, name)).or_insert((0, 0_i64));
+                entry.0 += u64::from(finished_in_period);
+                entry.1 += time_in_period;
             }
         }
     }
+    let breakdown = |groups: BTreeMap<_, _>| {
+        groups.into_iter().map(|((id, name), (count, duration))| {
+            json!({"id":id,"name":name,"completed_focus":count,"focus_seconds":duration/1000})
+        }).collect::<Vec<_>>()
+    };
     Ok(
-        json!({"period":period,"start_date":start.to_string(),"end_date_exclusive":end.to_string(),"completed_focus":focus,"focus_seconds":millis/1000,"outcomes":{"completed":completed,"canceled":canceled,"skipped":skipped}}),
+        json!({"period":period,"start_date":start.to_string(),"end_date_exclusive":end.to_string(),"completed_focus":focus,"completed_breaks":completed-focus,"focus_seconds":millis/1000,"outcomes":{"completed":completed,"canceled":canceled,"skipped":skipped},"by_task":breakdown(breakdown_by_task),"by_project":breakdown(breakdown_by_project)}),
     )
 }

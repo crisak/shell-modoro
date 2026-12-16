@@ -235,6 +235,7 @@ pub fn task(path: &Path, args: TaskArgs) -> CliResult {
                 path,
                 id,
                 TaskUpdate {
+                    status: None,
                     title,
                     description,
                     project_id: if clear_project {

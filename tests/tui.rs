@@ -1,0 +1,345 @@
+use crossterm::event::{
+    Event, KeyCode, KeyEvent, KeyEventKind, KeyEventState, KeyModifiers, MouseButton, MouseEvent,
+    MouseEventKind,
+};
+use ratatui::{Terminal, backend::TestBackend};
+use shell_modoro::{
+    catalog::{self, Kind, TaskInput, TaskUpdate},
+    timer::Phase,
+    tui::{App, Tab, run_loop, runtime::*},
+};
+use std::{
+    cell::RefCell,
+    path::Path,
+    rc::Rc,
+    sync::atomic::{AtomicBool, Ordering},
+};
+use tempfile::tempdir;
+
+#[derive(Default)]
+struct Shared {
+    actions: Vec<Action>,
+    saved: Vec<Vec<Pref>>,
+}
+
+struct Mock(Rc<RefCell<Shared>>, Vec<Pref>);
+
+impl Runtime for Mock {
+    fn status(&mut self) -> RuntimeResult<Status> {
+        Ok(Status {
+            timer: TimerView {
+                state: RunState::Running,
+                phase: Some(Phase::Focus),
+                remaining: std::time::Duration::from_secs(754),
+                duration: std::time::Duration::from_secs(1500),
+                task_id: Some(1),
+            },
+            worker: WorkerView {
+                running: true,
+                detail: "pid 7".into(),
+            },
+        })
+    }
+    fn act(&mut self, action: Action) -> RuntimeResult<()> {
+        self.0.borrow_mut().actions.push(action);
+        Ok(())
+    }
+    fn stats(&mut self, _: Period) -> RuntimeResult<Stats> {
+        Ok(Stats {
+            completed_focus: 3,
+            completed_breaks: 2,
+            ..Default::default()
+        })
+    }
+    fn preferences(&mut self) -> RuntimeResult<Vec<Pref>> {
+        Ok(self.1.clone())
+    }
+    fn set_preferences(&mut self, _: &[Pref], edited: &[Pref]) -> RuntimeResult<()> {
+        self.0.borrow_mut().saved.push(edited.to_vec());
+        self.1 = edited.to_vec();
+        Ok(())
+    }
+    fn export(&mut self, _: &Path) -> RuntimeResult<String> {
+        Ok("exported".into())
+    }
+    fn import(&mut self, _: &Path) -> RuntimeResult<String> {
+        Ok("imported".into())
+    }
+    fn palette(&mut self) -> Option<Palette> {
+        None
+    }
+}
+
+fn prefs() -> Vec<Pref> {
+    vec![Pref {
+        key: "autostart".into(),
+        label: "Autostart".into(),
+        value: PrefValue::Bool(false),
+    }]
+}
+
+struct Fixture {
+    _dir: tempfile::TempDir,
+    path: std::path::PathBuf,
+    shared: Rc<RefCell<Shared>>,
+    app: App,
+}
+
+fn fixture() -> Fixture {
+    let dir = tempdir().unwrap();
+    let path = dir.path().to_path_buf();
+    catalog::add_named(&path, Kind::Project, "Home").unwrap();
+    for title in ["Write report", "Fix bug"] {
+        catalog::add_task(
+            &path,
+            TaskInput {
+                title: title.into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    }
+    let shared = Rc::new(RefCell::new(Shared::default()));
+    let app = App::new(&path, Box::new(Mock(shared.clone(), prefs())));
+    Fixture {
+        _dir: dir,
+        path,
+        shared,
+        app,
+    }
+}
+
+fn key(code: KeyCode) -> Event {
+    Event::Key(KeyEvent {
+        code,
+        modifiers: KeyModifiers::NONE,
+        kind: KeyEventKind::Press,
+        state: KeyEventState::NONE,
+    })
+}
+fn ch(c: char) -> Event {
+    key(KeyCode::Char(c))
+}
+fn type_text(app: &mut App, text: &str) {
+    for c in text.chars() {
+        app.handle_event(ch(c));
+    }
+}
+fn screen(app: &mut App, w: u16, h: u16) -> String {
+    let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
+    terminal.draw(|f| app.draw(f)).unwrap();
+    let buffer = terminal.backend().buffer();
+    (0..h)
+        .map(|y| (0..w).map(|x| buffer[(x, y)].symbol()).collect::<String>())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+fn locate(text: &str, needle: &str) -> (u16, u16) {
+    for (y, line) in text.lines().enumerate() {
+        if let Some(x) = line.find(needle) {
+            return (line[..x].chars().count() as u16, y as u16);
+        }
+    }
+    panic!("{needle:?} not on screen:\n{text}");
+}
+fn click(app: &mut App, (x, y): (u16, u16)) {
+    app.handle_event(Event::Mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: x,
+        row: y,
+        modifiers: KeyModifiers::NONE,
+    }));
+}
+
+#[test]
+fn smoke_wide_layout_shows_all_panels() {
+    let mut f = fixture();
+    let s = screen(&mut f.app, 120, 30);
+    for want in [
+        "Tasks (2)",
+        "Write report",
+        "Timer",
+        "Focus running",
+        "12:34",
+        "Today",
+        "Worker running",
+        "Focus completed: 3",
+    ] {
+        assert!(s.contains(want), "missing {want:?}:\n{s}");
+    }
+}
+
+#[test]
+fn small_and_tiny_terminals_do_not_panic() {
+    let mut f = fixture();
+    let s = screen(&mut f.app, 50, 12);
+    assert!(
+        s.contains("Focus 12:34") && s.contains("Write report"),
+        "{s}"
+    );
+    assert!(screen(&mut f.app, 20, 5).contains("too small"));
+    for (w, h) in [(1, 1), (40, 10), (200, 3)] {
+        screen(&mut f.app, w, h);
+    }
+}
+
+#[test]
+fn navigation_with_arrows_vim_and_tabs() {
+    let mut f = fixture();
+    f.app.handle_event(ch('j'));
+    f.app.handle_event(ch('s'));
+    f.app.handle_event(key(KeyCode::Up));
+    f.app.handle_event(ch('s'));
+    assert_eq!(
+        f.shared.borrow().actions,
+        [Action::Start { task_id: 2 }, Action::Start { task_id: 1 }]
+    );
+    f.app.handle_event(key(KeyCode::Tab));
+    let s = screen(&mut f.app, 100, 24);
+    assert!(s.contains("Projects (1)") && s.contains("Home"), "{s}");
+    f.app.handle_event(ch('5'));
+    assert!(screen(&mut f.app, 100, 24).contains("Autostart"));
+    f.app.handle_event(key(KeyCode::Esc));
+    assert!(screen(&mut f.app, 100, 24).contains("Tasks (2)"));
+}
+
+#[test]
+fn add_edit_form_validates_and_shows_errors() {
+    let mut f = fixture();
+    f.app.handle_event(ch('a'));
+    f.app.handle_event(Event::Key(KeyEvent::new(
+        KeyCode::Char('s'),
+        KeyModifiers::CONTROL,
+    )));
+    assert!(screen(&mut f.app, 100, 24).contains("name must be nonempty"));
+    type_text(&mut f.app, "New thing");
+    f.app.handle_event(Event::Key(KeyEvent::new(
+        KeyCode::Char('s'),
+        KeyModifiers::CONTROL,
+    )));
+    let tasks = catalog::list_tasks(&f.path, &Default::default()).unwrap();
+    assert_eq!(tasks.len(), 3);
+    assert_eq!(tasks[2].title, "New thing");
+    assert!(screen(&mut f.app, 100, 24).contains("Added task #3"));
+}
+
+#[test]
+fn edit_detects_concurrent_change_and_requires_second_save() {
+    let mut f = fixture();
+    f.app.handle_event(ch('e'));
+    type_text(&mut f.app, "!");
+    catalog::update_task(
+        &f.path,
+        1,
+        TaskUpdate {
+            priority: Some("high".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let save = Event::Key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL));
+    f.app.handle_event(save.clone());
+    assert_eq!(
+        catalog::show_task(&f.path, 1).unwrap().title,
+        "Write report"
+    );
+    assert!(screen(&mut f.app, 100, 24).contains("changed elsewhere (priority)"));
+    f.app.handle_event(save);
+    assert_eq!(
+        catalog::show_task(&f.path, 1).unwrap().title,
+        "Write report!"
+    );
+}
+
+#[test]
+fn delete_requires_confirmation_and_escape_cancels() {
+    let mut f = fixture();
+    f.app.handle_event(ch('d'));
+    assert!(screen(&mut f.app, 100, 24).contains("Delete task #1"));
+    f.app.handle_event(key(KeyCode::Esc));
+    assert_eq!(
+        catalog::list_tasks(&f.path, &Default::default())
+            .unwrap()
+            .len(),
+        2
+    );
+    f.app.handle_event(ch('d'));
+    f.app.handle_event(key(KeyCode::Enter)); // focus starts on No
+    assert_eq!(
+        catalog::list_tasks(&f.path, &Default::default())
+            .unwrap()
+            .len(),
+        2
+    );
+    f.app.handle_event(ch('d'));
+    f.app.handle_event(ch('y'));
+    assert_eq!(
+        catalog::list_tasks(&f.path, &Default::default())
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+#[test]
+fn mouse_selects_tabs_rows_and_double_click_edits() {
+    let mut f = fixture();
+    let s = screen(&mut f.app, 100, 24);
+    click(&mut f.app, locate(&s, "Fix bug"));
+    f.app.handle_event(ch('s'));
+    assert_eq!(f.shared.borrow().actions, [Action::Start { task_id: 2 }]);
+    let at = locate(&s, "Fix bug");
+    click(&mut f.app, at);
+    click(&mut f.app, at);
+    assert!(screen(&mut f.app, 100, 24).contains("Edit task #2"));
+    f.app.handle_event(key(KeyCode::Esc));
+    click(&mut f.app, locate(&s, "Projects"));
+    assert!(screen(&mut f.app, 100, 24).contains("Projects (1)"));
+    assert_eq!(f.app.tab(), Tab::Projects);
+}
+
+#[test]
+fn settings_save_and_quit_confirmation() {
+    let mut f = fixture();
+    f.app.handle_event(ch('5'));
+    f.app.handle_event(key(KeyCode::Right));
+    f.app.handle_event(ch('q'));
+    assert!(!f.app.should_quit());
+    f.app.handle_event(ch('n'));
+    f.app.handle_event(ch('w'));
+    assert_eq!(f.shared.borrow().saved[0][0].value, PrefValue::Bool(true));
+    f.app.handle_event(ch('q'));
+    assert!(f.app.should_quit());
+}
+
+#[test]
+fn detached_runtime_reports_errors_and_reads_do_not_create_profile() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("fresh");
+    let mut app = App::new(&path, Box::new(Detached));
+    let s = screen(&mut app, 120, 30);
+    assert!(
+        s.contains("Unavailable: timer runtime is not") && s.contains("No tasks"),
+        "{s}"
+    );
+    app.handle_event(ch('p'));
+    assert!(screen(&mut app, 200, 30).contains("timer runtime is not connected"));
+    assert!(!path.exists());
+}
+
+#[test]
+fn loop_stops_on_ctrl_c_and_on_stop_flag() {
+    let mut f = fixture();
+    let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+    let stop = AtomicBool::new(false);
+    let mut events = vec![Event::Key(KeyEvent::new(
+        KeyCode::Char('c'),
+        KeyModifiers::CONTROL,
+    ))];
+    run_loop(&mut terminal, &mut f.app, |_| Ok(events.pop()), &stop).unwrap();
+    assert!(f.app.should_quit());
+    let mut f = fixture();
+    stop.store(true, Ordering::SeqCst);
+    run_loop(&mut terminal, &mut f.app, |_| Ok(None), &stop).unwrap();
+    assert!(!f.app.should_quit());
+}

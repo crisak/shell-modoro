@@ -106,7 +106,10 @@ fn output(data: serde_json::Value) -> Output {
             serde_json::Value::Array(items) => {
                 items.iter().map(text).collect::<Vec<_>>().join("\n\n")
             }
-            serde_json::Value::String(s) => s.clone(),
+            serde_json::Value::String(text) => text
+                .chars()
+                .map(|ch| if ch.is_control() { ' ' } else { ch })
+                .collect(),
             serde_json::Value::Null => "—".into(),
             other => other.to_string(),
         }

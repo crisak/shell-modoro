@@ -1,0 +1,12 @@
+{
+  "tooltip.inactive": "Shell Modoro: no interval running",
+  "tooltip.waiting": "Shell Modoro: next interval is ready",
+  "tooltip.unavailable": "Shell Modoro: status unavailable",
+  "tooltip.focus": "Focus: %1 left",
+  "tooltip.short_break": "Short break: %1 left",
+  "tooltip.long_break": "Long break: %1 left",
+  "tooltip.paused.focus": "Focus paused: %1 left",
+  "tooltip.paused.short_break": "Short break paused: %1 left",
+  "tooltip.paused.long_break": "Long break paused: %1 left",
+  "tooltip.withTask": "%1 (task %2)"
+}
