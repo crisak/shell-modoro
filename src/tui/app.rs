@@ -519,6 +519,26 @@ impl App {
                 self.refresh();
                 self.info(message);
             }
+            Purpose::ThemeFile => {
+                let value = form.text_value(0).trim();
+                crate::session::validate_preference("theme", value)
+                    .map_err(|error| error.to_string())?;
+                let theme = self
+                    .edited
+                    .iter_mut()
+                    .find(|pref| pref.key == "theme")
+                    .ok_or("Theme is unavailable.")?;
+                if let PrefValue::Choice { options, selected } = &mut theme.value {
+                    *selected = options
+                        .iter()
+                        .position(|option| option == value)
+                        .unwrap_or_else(|| {
+                            options.push(value.into());
+                            options.len() - 1
+                        });
+                }
+                self.info("Theme selected. Press w to save preferences.");
+            }
         }
         Ok(())
     }
@@ -765,6 +785,12 @@ impl App {
             }
             KeyCode::Esc => self.tab = Tab::Tasks,
             KeyCode::Char('w') => self.save_prefs(),
+            KeyCode::Char('p') => self.open(Form::prompt(
+                Purpose::ThemeFile,
+                "Theme palette file",
+                "Absolute path",
+                "",
+            )),
             KeyCode::Char('s') if ctrl => self.save_prefs(),
             KeyCode::Left | KeyCode::Char('h') => self.change_pref(-1),
             KeyCode::Right | KeyCode::Char('l') | KeyCode::Char(' ') | KeyCode::Enter => {

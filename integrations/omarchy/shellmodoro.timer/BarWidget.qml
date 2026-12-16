@@ -10,8 +10,9 @@ import "Status.js" as Status
 BarWidget {
   id: root
   moduleName: "shellmodoro.timer"
-  implicitWidth: enabledByProfile ? button.implicitWidth : 0
+  implicitWidth: button.implicitWidth
   implicitHeight: button.implicitHeight
+  visible: enabledByProfile
 
   // The last reading. `omarchy agent look plugin --set` can set these, with
   // pollEnabled false, to look at each state without a running timer.

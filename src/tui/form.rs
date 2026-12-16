@@ -126,6 +126,7 @@ pub enum Purpose {
     Filter,
     Export,
     Import,
+    ThemeFile,
 }
 
 pub enum FormEvent {

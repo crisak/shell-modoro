@@ -23,6 +23,8 @@ QtObject {
 
     var idle = Status.parse(envelope({ status: "idle", phase: null, remaining_seconds: null, task_id: null }))
     check("idle reading", idle !== null && idle.phase === null && idle.remainingSeconds === 0 && idle.taskId === null)
+    check("bar preference", idle.enabled &&
+      Status.parse(envelope({ status: "idle", bar_enabled: false })).enabled === false)
 
     var waiting = Status.parse(envelope({ status: "waiting", phase: "short_break" }))
     check("waiting without counters", waiting !== null && waiting.remainingSeconds === 0)

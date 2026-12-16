@@ -715,7 +715,7 @@ fn draw_help(app: &App, frame: &mut Frame, area: Rect) {
         "        E export backup  I import backup",
         "Projects, Tags: a add  e rename  d delete",
         "Stats: d day  w week  m month",
-        "Settings: left/right or space change  +/- by 5  w save",
+        "Settings: left/right or space change  +/- by 5  p palette file  w save",
         "Forms: Tab next field  Ctrl+S save  Esc cancel",
         "Mouse: click selects, double click opens, wheel scrolls",
         "Ctrl+C or q quits; the timer keeps running.",

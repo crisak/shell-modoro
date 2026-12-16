@@ -292,8 +292,10 @@ fn validate_row(table: &Table, data: &Value) -> Result<Vec<SqlValue>> {
         {
             return Err(invalid("Invalid paused timer in backup."));
         }
-        if text("status") == Some("waiting") && text("phase").is_none() {
-            return Err(invalid("Missing the waiting timer phase."));
+        if text("status") == Some("waiting")
+            && !matches!(text("phase"), Some("focus" | "short_break" | "long_break"))
+        {
+            return Err(invalid("Missing or invalid waiting timer phase."));
         }
     }
     if matches!(
