@@ -36,7 +36,8 @@ impl LiveRuntime {
 
     fn start_worker(&self) -> RuntimeResult<()> {
         let started = runtime::is_running(&self.profile).map_err(message)?
-            || self.default_profile && service::start_if_installed().map_err(message)?;
+            || self.default_profile
+                && service::start_if_installed(&self.profile).map_err(message)?;
         if !started {
             runtime::start(&self.profile).map_err(message)?;
         }
@@ -203,6 +204,14 @@ impl Runtime for LiveRuntime {
                 );
             }
             service::configure_autostart(&self.profile, autostart == "true").map_err(message)?;
+            if let Err(error) = session::update_preferences(&self.profile, &original, &changes) {
+                service::configure_autostart(&self.profile, original["autostart"] == "true")
+                    .map_err(|rollback| {
+                        format!("{error}. Start-on-login could not be restored: {rollback}")
+                    })?;
+                return Err(error.to_string());
+            }
+            return Ok(());
         }
         session::update_preferences(&self.profile, &original, &changes).map_err(message)
     }

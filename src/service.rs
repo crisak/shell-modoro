@@ -1,8 +1,9 @@
 use std::env;
 use std::fs;
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+use std::time::{Duration, Instant};
 
 const UNIT: &str = "shell-modoro.service";
 const MARKER: &str = "# Managed by Shell Modoro\n";
@@ -46,20 +47,24 @@ fn unit_path() -> io::Result<PathBuf> {
 
 fn unit_content() -> io::Result<String> {
     let exe = env::current_exe()?;
-    let exe = exe
+    let profile = crate::profile::data_dir(None).map_err(io::Error::other)?;
+    let exe = unit_argument(&exe)?;
+    let profile = unit_argument(&profile)?;
+    Ok(format!(
+        "{MARKER}[Unit]\nDescription=Shell Modoro timer worker\n\n[Service]\nType=exec\nExecStart=\"{exe}\" --data-dir \"{profile}\" daemon run\nRestart=on-failure\nRestartSec=2\n\n[Install]\nWantedBy=default.target\n"
+    ))
+}
+
+fn unit_argument(path: &Path) -> io::Result<String> {
+    let raw = path
         .to_str()
         .filter(|path| !path.chars().any(char::is_control))
-        .ok_or_else(|| {
-            io::Error::other("The executable path must be UTF-8 without control characters.")
-        })?;
-    let escaped = exe
+        .ok_or_else(|| io::Error::other("Unit paths must be UTF-8 without control characters."))?;
+    Ok(raw
         .replace('\\', "\\\\")
         .replace('"', "\\\"")
         .replace('%', "%%")
-        .replace('$', "$$");
-    Ok(format!(
-        "{MARKER}[Unit]\nDescription=Shell Modoro timer worker\n\n[Service]\nExecStart=\"{escaped}\" daemon run\nRestart=on-failure\nRestartSec=2\n\n[Install]\nWantedBy=default.target\n"
-    ))
+        .replace('$', "$$"))
 }
 
 pub fn install() -> io::Result<PathBuf> {
@@ -153,16 +158,38 @@ pub fn configure_autostart(
     Ok(())
 }
 
-pub fn start_if_installed() -> io::Result<bool> {
+pub fn start_if_installed(profile: &Path) -> io::Result<bool> {
     let system = status()?;
     if system.available && system.installed {
+        if fs::read_to_string(unit_path()?)? != unit_content()? {
+            return Err(io::Error::other(
+                "The installed unit does not match this executable and default profile.",
+            ));
+        }
         checked(&["start", UNIT])?;
-        return Ok(true);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            if crate::runtime::is_running(profile).map_err(io::Error::other)? {
+                return Ok(true);
+            }
+            if Instant::now() >= deadline {
+                return Err(io::Error::other(
+                    "Systemd did not start a worker for this profile.",
+                ));
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
     }
     Ok(false)
 }
 
 pub fn stop_if_active() -> io::Result<bool> {
+    match fs::read_to_string(unit_path()?) {
+        Ok(content) if content == unit_content()? => {}
+        Ok(_) => return Ok(false),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error),
+    }
     if systemctl(&["is-active", "--quiet", UNIT]).is_ok_and(|output| output.status.success()) {
         checked(&["stop", UNIT])?;
         return Ok(true);

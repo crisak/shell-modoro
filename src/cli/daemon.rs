@@ -75,7 +75,7 @@ pub fn start(profile: &Path, is_default: bool) -> Result<(), CliError> {
     if runtime::is_running(profile).map_err(failure)? {
         return Ok(());
     }
-    if is_default && service::start_if_installed().map_err(failure)? {
+    if is_default && service::start_if_installed(profile).map_err(failure)? {
         return Ok(());
     }
     runtime::start(profile).map_err(failure)
