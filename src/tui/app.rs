@@ -180,6 +180,8 @@ pub struct App {
     pub(super) confirm: Option<Confirm>,
     pub(super) notice: Option<Notice>,
     pub(super) refresh_error: Option<String>,
+    /// The local date as of the last refresh; due dates are compared with it.
+    pub(super) today: chrono::NaiveDate,
     /// The task of the running focus when it is already completed.
     pub(super) active_task_completed: Option<i64>,
     pub(super) hits: Hits,
@@ -270,6 +272,7 @@ impl App {
             confirm: None,
             notice: None,
             refresh_error: None,
+            today: chrono::Local::now().date_naive(),
             active_task_completed: None,
             hits: Hits::default(),
             quit: false,
@@ -298,6 +301,7 @@ impl App {
 
     fn refresh_fast(&mut self) {
         let before = self.status.as_ref().ok().map(|status| status.timer.clone());
+        self.today = self.runtime.today();
         self.status = self.runtime.status();
         let advanced = match (&before, &self.status) {
             (Some(before), Ok(status)) => auto_advance_notice(before, &status.timer),

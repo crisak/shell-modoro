@@ -193,6 +193,10 @@ pub trait Runtime {
     fn import(&mut self, source: &std::path::Path) -> RuntimeResult<String>;
     /// Latest desktop palette, or `None` to keep the terminal defaults.
     fn palette(&mut self) -> Option<Palette>;
+    /// The local date that due dates are compared with.
+    fn today(&mut self) -> chrono::NaiveDate {
+        chrono::Local::now().date_naive()
+    }
 }
 
 /// Runtime used until a worker is connected: reads fail with a clear message.
