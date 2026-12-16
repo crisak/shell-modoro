@@ -40,6 +40,13 @@ pub struct TimerView {
     pub task_completed_focus: Option<u32>,
 }
 
+impl TimerView {
+    /// Time worked in the active interval, as far as the last read shows.
+    pub fn elapsed(&self) -> Duration {
+        self.duration.saturating_sub(self.remaining)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct WorkerView {
     pub running: bool,
@@ -59,8 +66,16 @@ pub enum Action {
     Start {
         task_id: i64,
     },
+    /// Replace the task of the whole running or paused focus.
     Assign {
         task_id: Option<i64>,
+    },
+    /// Close the running or paused focus early, keeping the time worked.
+    Finish,
+    /// Move the rest of the running or paused focus to another task; the time
+    /// already worked stays with the previous task.
+    Switch {
+        task_id: i64,
     },
     /// Start the proposed phase after an interval ended.
     Next,
@@ -96,6 +111,9 @@ pub struct Stats {
     pub completed_breaks: u32,
     pub canceled: u32,
     pub skipped: u32,
+    /// Focus intervals closed early. Their time is part of `focus_time`, but
+    /// they are not completed focus.
+    pub finished_early: u32,
     pub focus_time: Duration,
     pub by_project: Vec<FocusGroup>,
     pub by_tag: Vec<FocusGroup>,

@@ -1,5 +1,5 @@
 //! Rendering. Drawing performs no I/O; it records click targets in `App::hits`.
-use super::app::{App, Confirm, Hits, Modal, StatsView, Tab};
+use super::app::{App, Confirm, FINISH_KEY, Hits, Modal, StatsView, Tab, worked_text};
 use super::form::{Field, Form};
 use super::runtime::{Palette, Period, PrefValue, RunState, Stats, TimerView};
 use crate::timer::Phase;
@@ -16,6 +16,8 @@ use std::time::Duration;
 pub const MIN_WIDTH: u16 = 40;
 pub const MIN_HEIGHT: u16 = 10;
 const WIDE_WIDTH: u16 = 96;
+/// Narrowest task list that also shows the worked-time marker.
+const WORKED_MARKER_WIDTH: u16 = 64;
 const SIDEBAR: u16 = 36;
 const LABEL: u16 = 21;
 const NEW_OFFER: &str = "n: new";
@@ -78,8 +80,10 @@ pub fn draw(app: &mut App, frame: &mut Frame) {
         draw_content(app, frame, content);
         draw_sidebar(app, frame, side);
     } else {
+        let hint_rows = completed_notice(app).map_or(0, |n| wrapped_rows(&n, body.width));
+        let strip_rows = (1 + hint_rows).min(body.height.saturating_sub(3).max(1));
         let [strip, content] =
-            Layout::vertical([Constraint::Length(1), Constraint::Min(1)]).areas(body);
+            Layout::vertical([Constraint::Length(strip_rows), Constraint::Min(1)]).areas(body);
         draw_strip(app, frame, strip);
         draw_content(app, frame, content);
     }
@@ -218,6 +222,36 @@ fn draw_gauge(app: &App, frame: &mut Frame, area: Rect, t: &TimerView) {
     );
 }
 
+/// Persistent hint while the running focus belongs to a completed task.
+fn completed_notice(app: &App) -> Option<String> {
+    let timer = active(app).filter(|t| t.phase == Some(Phase::Focus))?;
+    let id = timer
+        .task_id
+        .filter(|id| app.active_task_completed == Some(*id))?;
+    Some(format!(
+        "Task #{id} completed · s: move the rest to another task · {FINISH_KEY}: finish early"
+    ))
+}
+
+/// Rows `text` takes when word-wrapped to `width` columns.
+fn wrapped_rows(text: &str, width: u16) -> u16 {
+    let width = usize::from(width.max(1));
+    let (mut rows, mut used) = (1, 0);
+    for word in text.split_whitespace() {
+        let len = word.chars().count();
+        if used > 0 && used + 1 + len > width {
+            rows += 1;
+            used = 0;
+        }
+        used += if used > 0 { 1 + len } else { len };
+        while used > width {
+            rows += 1;
+            used -= width;
+        }
+    }
+    rows
+}
+
 fn timer_lines(app: &App) -> Vec<Line<'static>> {
     let muted = Style::new().fg(app.palette.muted);
     let err = Style::new().fg(app.palette.error);
@@ -271,6 +305,9 @@ fn timer_lines(app: &App) -> Vec<Line<'static>> {
             )
         });
         lines.push(Line::from(format!("{title}{progress}")));
+        if let Some(notice) = completed_notice(app) {
+            lines.push(Line::styled(notice, muted));
+        }
     }
     lines
 }
@@ -297,6 +334,10 @@ fn stats_lines(stats: &Result<Stats, String>, error: Style) -> Vec<Line<'static>
             Line::from(format!("Focus completed: {}", s.completed_focus)),
             Line::from(format!("Breaks completed: {}", s.completed_breaks)),
             Line::from(format!("Focus time: {}", hm(s.focus_time))),
+            Line::from(format!(
+                "Finished early: {} (worked time, not pomodoros)",
+                s.finished_early
+            )),
             Line::from(format!("Canceled: {}  Skipped: {}", s.canceled, s.skipped)),
         ],
         Err(e) => vec![Line::styled(format!("Unavailable: {e}"), error)],
@@ -334,14 +375,19 @@ fn worker_line(app: &App) -> Line<'static> {
 
 fn draw_sidebar(app: &mut App, frame: &mut Frame, area: Rect) {
     let show_stats = area.height >= 17;
+    // The completed-task hint wraps in the narrow sidebar; give it its rows.
+    let timer_height = completed_notice(app).map_or(8, |notice| {
+        (6 + wrapped_rows(&notice, area.width.saturating_sub(2)))
+            .clamp(8, area.height.saturating_sub(3).max(8))
+    });
     let rows = if show_stats {
         vec![
-            Constraint::Length(8),
+            Constraint::Length(timer_height),
             Constraint::Length(6),
             Constraint::Min(3),
         ]
     } else {
-        vec![Constraint::Length(8), Constraint::Min(3)]
+        vec![Constraint::Length(timer_height), Constraint::Min(3)]
     };
     let areas = Layout::vertical(rows).split(area);
     let err = Style::new().fg(app.palette.error);
@@ -399,6 +445,15 @@ fn draw_strip(app: &App, frame: &mut Frame, area: Rect) {
         .map_or(String::new(), |s| format!(" | today {}", s.completed_focus));
     let style = Style::new().fg(app.palette.accent);
     let text = format!("{timer} | {worker}{today}");
+    let [area, hint] = Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).areas(area);
+    if let Some(notice) = completed_notice(app) {
+        frame.render_widget(
+            Paragraph::new(notice)
+                .style(Style::new().fg(app.palette.muted))
+                .wrap(Wrap { trim: true }),
+            hint,
+        );
+    }
     match active(app) {
         Some(t) if area.width >= 64 => {
             let [text_area, gauge] =
@@ -482,6 +537,20 @@ fn draw_list(
     app.lists[index] = state;
 }
 
+/// `Worked: 1h 25m · 3/4`, `Worked: 1h 25m · 3 pomodoros` or `Worked: 0m`.
+fn worked_line(t: &crate::catalog::Task) -> String {
+    let worked = worked_text(t.focus_seconds);
+    let done = t.completed_focus_count;
+    match t.estimate {
+        Some(estimate) => format!("Worked: {worked} · {done}/{estimate}"),
+        None if done == 0 => format!("Worked: {worked}"),
+        None => format!(
+            "Worked: {worked} · {done} pomodoro{}",
+            if done == 1 { "" } else { "s" }
+        ),
+    }
+}
+
 fn draw_content(app: &mut App, frame: &mut Frame, area: Rect) {
     match app.tab {
         Tab::Tasks => {
@@ -538,6 +607,11 @@ fn draw_content(app: &mut App, frame: &mut Frame, area: Rect) {
                         format!("[{actual}/{estimate}] ")
                     }
                 });
+                let worked = if t.focus_seconds > 0 && list_area.width >= WORKED_MARKER_WIDTH {
+                    format!(" · {}", worked_text(t.focus_seconds))
+                } else {
+                    String::new()
+                };
                 let line = Line::from(vec![
                     Span::raw(format!("{run} {mark} ")),
                     Span::styled(
@@ -545,7 +619,7 @@ fn draw_content(app: &mut App, frame: &mut Frame, area: Rect) {
                         Style::new().fg(if completed { p.muted } else { color }),
                     ),
                     Span::raw(format!(
-                        " #{} {estimate}{}{project}{tags}{due}",
+                        " #{} {estimate}{}{worked}{project}{tags}{due}",
                         t.id, t.title
                     )),
                 ]);
@@ -580,6 +654,7 @@ fn draw_content(app: &mut App, frame: &mut Frame, area: Rect) {
                             t.priority,
                             t.due_date.as_deref().unwrap_or("no due date")
                         )),
+                        Line::from(worked_line(t)),
                         Line::from(if t.description.is_empty() {
                             "(no description)".to_string()
                         } else {
@@ -703,9 +778,17 @@ fn draw_stats(app: &mut App, frame: &mut Frame, area: Rect) {
             ),
             hint,
         );
-        (list, "Focus by tag", "No tag")
+        (
+            list,
+            "Focus by tag · time includes finished early",
+            "No tag",
+        )
     } else {
-        (content, "Focus by project", "No project")
+        (
+            content,
+            "Focus by project · time includes finished early",
+            "No project",
+        )
     };
     let items = stats
         .as_ref()
@@ -870,7 +953,7 @@ fn draw_footer(app: &App, frame: &mut Frame, area: Rect) {
     let wide = area.width >= 90;
     let hints = match (app.tab, wide) {
         (Tab::Tasks, true) => {
-            "? help  a add  e edit  Space done/reopen  / find  f status  P project  T tag  s start/assign"
+            "? help  a add  e edit  Space done  / find  f status  P proj  T tag  s start  v finish early"
         }
         (Tab::Tasks, false) => "? help  a add  e edit  s start/assign",
         (Tab::Projects | Tab::Tags, _) => "a add  e rename  d delete  Esc back  ? help  q quit",
@@ -1137,6 +1220,20 @@ fn draw_confirm(
     vec![(yes, true), (no, false)]
 }
 
+fn help_line(key: &'static str, action: &'static str, palette: &Palette) -> Line<'static> {
+    if action.is_empty() {
+        Line::styled(
+            key,
+            Style::new().fg(palette.text).add_modifier(Modifier::BOLD),
+        )
+    } else {
+        Line::from(vec![
+            Span::styled(format!("{key:<12}"), Style::new().fg(palette.accent)),
+            Span::styled(action, Style::new().fg(palette.text)),
+        ])
+    }
+}
+
 fn draw_help(tab: Tab, palette: &Palette, scroll: &mut u16, frame: &mut Frame, area: Rect) {
     let commands: &[(&str, &str)] = match tab {
         Tab::Tasks => &[
@@ -1152,11 +1249,12 @@ fn draw_help(tab: Tab, palette: &Palette, scroll: &mut u16, frame: &mut Frame, a
             ("T", "Cycle tag filters"),
             ("Esc", "Clear filters"),
             ("Timer", ""),
-            ("s", "Start focus or attach the selected task"),
-            ("A", "Remove the task from an active focus"),
+            ("s", "Start focus, or move the rest to the task"),
+            ("A", "Remove the task from the whole focus"),
             ("n", "Start the next interval"),
             ("p / r", "Pause or resume"),
-            ("S / c", "Skip or cancel"),
+            ("S / c", "Skip or cancel (neither keeps time)"),
+            ("v", "Finish the focus early and keep its time"),
             ("Data", ""),
             ("E / I", "Export or import a backup"),
         ],
@@ -1179,28 +1277,48 @@ fn draw_help(tab: Tab, palette: &Palette, scroll: &mut u16, frame: &mut Frame, a
             ("Esc", "Discard unsaved changes or return"),
         ],
     };
+    let flows: &[&str] = if tab == Tab::Tasks {
+        &[
+            "Common flows",
+            "Finished early",
+            "  v, then Yes. The time stays as",
+            "  worked time, not a pomodoro.",
+            "Continue on another task",
+            "  Select it, press s, then Yes.",
+            "  Time so far stays with the old",
+            "  task; the rest moves.",
+            "Marked done by mistake",
+            "  Find it under Completed and",
+            "  press Space or x to reopen it.",
+        ]
+    } else {
+        &[]
+    };
     let common = [
         ("Navigation", ""),
         ("↑ / ↓", "Move between rows"),
         ("Tab / 1–5", "Switch tabs"),
         ("q", "Quit and leave the timer running"),
     ];
+    let flows = flows.iter().map(|text| {
+        if text.starts_with(' ') {
+            Line::styled(*text, Style::new().fg(palette.text))
+        } else {
+            Line::styled(
+                *text,
+                Style::new().fg(palette.text).add_modifier(Modifier::BOLD),
+            )
+        }
+    });
     let lines: Vec<_> = commands
         .iter()
-        .chain(&common)
-        .map(|(key, action)| {
-            if action.is_empty() {
-                Line::styled(
-                    *key,
-                    Style::new().fg(palette.text).add_modifier(Modifier::BOLD),
-                )
-            } else {
-                Line::from(vec![
-                    Span::styled(format!("{key:<12}"), Style::new().fg(palette.accent)),
-                    Span::styled(*action, Style::new().fg(palette.text)),
-                ])
-            }
-        })
+        .map(|(key, action)| help_line(key, action, palette))
+        .chain(flows)
+        .chain(
+            common
+                .iter()
+                .map(|(key, action)| help_line(key, action, palette)),
+        )
         .collect();
     let popup = centered(area, 66, lines.len() as u16 + 2);
     *scroll = (*scroll).min((lines.len() as u16).saturating_sub(popup.height.saturating_sub(2)));

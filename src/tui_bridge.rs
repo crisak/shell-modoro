@@ -102,8 +102,13 @@ impl Runtime for LiveRuntime {
             Action::Resume => ("resume", None, true),
             Action::Cancel => ("cancel", None, false),
             Action::Skip => ("skip", None, false),
+            Action::Finish => ("finish", None, false),
             Action::Assign { task_id } => {
                 session::assign_task(&self.profile, task_id, &now).map_err(message)?;
+                return Ok(());
+            }
+            Action::Switch { task_id } => {
+                session::switch(&self.profile, task_id, &now).map_err(message)?;
                 return Ok(());
             }
         };
@@ -143,6 +148,7 @@ impl Runtime for LiveRuntime {
             completed_breaks: count(&data["completed_breaks"]),
             canceled: count(&data["outcomes"]["canceled"]),
             skipped: count(&data["outcomes"]["skipped"]),
+            finished_early: count(&data["outcomes"]["finished_early"]),
             focus_time: Duration::from_secs(data["focus_seconds"].as_u64().unwrap_or(0)),
             by_project: groups(&data["by_project"]),
             by_tag: groups(&data["by_tag"]),
@@ -350,5 +356,79 @@ fn light_theme() -> crate::desktop::theme::Theme {
         muted: Rgb(79, 88, 111),
         red: Rgb(163, 46, 52),
         ..Theme::BUILTIN
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::catalog::{self, TaskInput};
+
+    fn task(path: &Path, title: &str) -> i64 {
+        let input = TaskInput {
+            title: title.into(),
+            ..Default::default()
+        };
+        catalog::add_task(path, input).unwrap().id
+    }
+
+    /// The system clock moved back, so a focus started then has time elapsed.
+    fn minutes_ago(minutes: i64) -> Clock {
+        let mut clock = Clock::system().unwrap();
+        let back = minutes * 60_000;
+        clock.wall_ms -= back;
+        clock.boot_ms -= back;
+        clock.monotonic_ms -= back;
+        clock
+    }
+
+    #[test]
+    fn switch_moves_the_rest_and_keeps_the_time_so_far_as_finished_early() {
+        let dir = tempfile::tempdir().unwrap();
+        let (first, second) = (task(dir.path(), "First"), task(dir.path(), "Second"));
+        session::command(dir.path(), "start", Some(first), &minutes_ago(10)).unwrap();
+        let mut runtime = LiveRuntime::new(dir.path(), false);
+
+        runtime.act(Action::Switch { task_id: second }).unwrap();
+        let timer = runtime.status().unwrap().timer;
+        assert_eq!(
+            (timer.state, timer.task_id),
+            (RunState::Running, Some(second))
+        );
+        assert!(
+            timer.elapsed() < Duration::from_secs(60),
+            "same clock continues"
+        );
+        assert_eq!(
+            catalog::show_task(dir.path(), first).unwrap().focus_seconds,
+            600
+        );
+
+        let stats = runtime.stats(Period::Day).unwrap();
+        assert_eq!(stats.finished_early, 1);
+        assert_eq!(stats.completed_focus, 0);
+        assert_eq!(stats.focus_time, Duration::from_secs(600));
+    }
+
+    #[test]
+    fn finish_keeps_the_elapsed_time_and_proposes_a_break() {
+        let dir = tempfile::tempdir().unwrap();
+        let id = task(dir.path(), "Only");
+        session::command(dir.path(), "start", Some(id), &minutes_ago(7)).unwrap();
+        let mut runtime = LiveRuntime::new(dir.path(), false);
+
+        runtime.act(Action::Finish).unwrap();
+        let timer = runtime.status().unwrap().timer;
+        assert_eq!(
+            (timer.state, timer.phase),
+            (RunState::Waiting, Some(Phase::ShortBreak))
+        );
+        assert_eq!(
+            catalog::show_task(dir.path(), id).unwrap().focus_seconds,
+            420
+        );
+        let stats = runtime.stats(Period::Day).unwrap();
+        assert_eq!((stats.finished_early, stats.completed_focus), (1, 0));
+        assert_eq!(stats.focus_time, Duration::from_secs(420));
     }
 }

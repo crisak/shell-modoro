@@ -5,6 +5,7 @@ use crossterm::event::{
 use ratatui::{Terminal, backend::TestBackend};
 use shell_modoro::{
     catalog::{self, Kind, TaskInput, TaskUpdate},
+    storage,
     timer::Phase,
     tui::{App, Tab, run_loop, runtime::*},
 };
@@ -387,6 +388,9 @@ fn active_focus_can_be_attached_and_completed_rows_can_be_reopened() {
     f.app.handle_event(ch(' '));
     assert_eq!(catalog::show_task(&f.path, 1).unwrap().status, "pending");
 
+    // Nothing worked yet: choosing another task replaces the whole interval.
+    f.shared.borrow_mut().timer = Some(timer(RunState::Running, Phase::Focus, 1500, Some(1)));
+    f.app.refresh();
     f.app.handle_event(key(KeyCode::Down));
     f.app.handle_event(ch('s'));
     assert!(screen(&mut f.app, 100, 24).contains("Reassign this focus"));
@@ -941,4 +945,336 @@ fn clicking_form_rows_still_moves_focus_but_not_under_the_prompt() {
     let task = catalog::show_task(&f.path, 3).unwrap();
     assert_eq!(task.estimate, Some(5));
     assert_eq!(names(&f.path, Kind::Project), ["Home", "Via prompt"]);
+}
+
+/// Logs `minutes` of focus for `task` in the isolated profile.
+fn log_focus(path: &Path, task: i64, outcome: &str, minutes: i64) {
+    let db = storage::open_writable(path).unwrap();
+    db.execute(
+        "INSERT INTO sessions(task_id,snapshot_task_id,phase,outcome,duration_ms,elapsed_ms,started_at_ms,ended_at_ms) VALUES (?1,?1,'focus',?2,1500000,?3,0,0)",
+        rusqlite::params![task, outcome, minutes * 60_000],
+    )
+    .unwrap();
+}
+
+/// Task #1 has 3 pomodoros and 10 early minutes (1h 25m); task #3 has the same
+/// work and an estimate of 4.
+fn worked_fixture() -> Fixture {
+    fixture_with(|path| {
+        catalog::add_task(
+            path,
+            TaskInput {
+                title: "Estimated".into(),
+                estimate: Some(4),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        for task in [1, 3] {
+            for _ in 0..3 {
+                log_focus(path, task, "completed", 25);
+            }
+            log_focus(path, task, "finished_early", 10);
+        }
+    })
+}
+
+fn running(f: &mut Fixture, remaining: u64, task: Option<i64>) {
+    f.shared.borrow_mut().timer = Some(timer(RunState::Running, Phase::Focus, remaining, task));
+    f.app.refresh();
+}
+
+#[test]
+fn finish_early_confirms_with_the_time_kept_and_runs_the_use_case() {
+    let mut f = fixture();
+    running(&mut f, 500, Some(1));
+    f.app.handle_event(ch('v'));
+    let s = screen(&mut f.app, 300, 24);
+    assert!(
+        s.contains("Finish this focus early? The 16m worked so far is kept for task #1"),
+        "{s}"
+    );
+    assert!(
+        s.contains("counts as worked time, but not as a pomodoro"),
+        "{s}"
+    );
+    assert!(f.shared.borrow().actions.is_empty());
+    f.app.handle_event(ch('n'));
+    assert!(f.shared.borrow().actions.is_empty());
+
+    f.app.handle_event(ch('v'));
+    f.app.handle_event(ch('y'));
+    assert_eq!(f.shared.borrow().actions, [Action::Finish]);
+    assert!(screen(&mut f.app, 300, 24).contains("Finished early. The time worked is kept"));
+}
+
+#[test]
+fn finish_early_is_rejected_without_elapsed_time_or_a_focus() {
+    let mut f = fixture();
+    running(&mut f, 1500, Some(1));
+    f.app.handle_event(ch('v'));
+    let s = screen(&mut f.app, 300, 24);
+    assert!(
+        s.contains("Nothing worked yet. Press c to cancel this focus instead."),
+        "{s}"
+    );
+    assert!(!s.contains("Confirm"));
+
+    f.shared.borrow_mut().timer = Some(timer(RunState::Running, Phase::ShortBreak, 100, None));
+    f.app.refresh();
+    f.app.handle_event(ch('v'));
+    assert!(screen(&mut f.app, 300, 24).contains("No running or paused focus to finish early."));
+
+    f.shared.borrow_mut().timer = Some(timer(RunState::Waiting, Phase::Focus, 0, None));
+    f.app.refresh();
+    f.app.handle_event(ch('v'));
+    assert!(screen(&mut f.app, 300, 24).contains("No running or paused focus to finish early."));
+    assert!(f.shared.borrow().actions.is_empty());
+}
+
+#[test]
+fn finish_early_works_for_a_paused_focus_without_a_task() {
+    let mut f = fixture();
+    f.shared.borrow_mut().timer = Some(timer(RunState::Paused, Phase::Focus, 1200, None));
+    f.app.refresh();
+    f.app.handle_event(ch('v'));
+    assert!(
+        screen(&mut f.app, 300, 24).contains("5m worked so far is kept as focus time with no task")
+    );
+    f.app.handle_event(ch('y'));
+    assert_eq!(f.shared.borrow().actions, [Action::Finish]);
+}
+
+#[test]
+fn cancel_and_skip_warn_that_worked_time_is_not_counted() {
+    let mut f = fixture();
+    running(&mut f, 500, Some(1));
+    f.app.handle_event(ch('c'));
+    let s = screen(&mut f.app, 300, 24);
+    assert!(
+        s.contains("Cancel the current interval? The 16m worked so far will not count in stats"),
+        "{s}"
+    );
+    assert!(s.contains("press v to finish early"), "{s}");
+    f.app.handle_event(ch('y'));
+    f.app.handle_event(ch('S'));
+    let s = screen(&mut f.app, 300, 24);
+    assert!(
+        s.contains("Skip this focus? The 16m worked so far will not count in stats"),
+        "{s}"
+    );
+    assert!(s.contains("press v to finish early"), "{s}");
+    assert!(f.shared.borrow().actions == [Action::Cancel]);
+    f.app.handle_event(ch('y'));
+    assert_eq!(f.shared.borrow().actions, [Action::Cancel, Action::Skip]);
+
+    // Nothing worked: no misleading time, and no finish suggestion.
+    running(&mut f, 1500, Some(1));
+    f.app.handle_event(ch('c'));
+    let s = screen(&mut f.app, 300, 24);
+    assert!(s.contains("Nothing has been worked yet."), "{s}");
+    assert!(!s.contains("press v to finish early"), "{s}");
+}
+
+#[test]
+fn skip_during_a_break_still_runs_without_confirmation() {
+    let mut f = fixture();
+    f.shared.borrow_mut().timer = Some(timer(RunState::Running, Phase::ShortBreak, 100, None));
+    f.app.refresh();
+    f.app.handle_event(ch('S'));
+    assert_eq!(f.shared.borrow().actions, [Action::Skip]);
+}
+
+#[test]
+fn s_switches_the_rest_of_a_worked_focus_and_assigns_an_unworked_one() {
+    let mut f = fixture();
+    running(&mut f, 500, Some(1));
+    f.app.handle_event(key(KeyCode::Down));
+    f.app.handle_event(ch('s'));
+    let s = screen(&mut f.app, 300, 24);
+    assert!(
+        s.contains(
+            "Move the rest of this focus to task #2? The 16m worked so far stays with task #1"
+        ),
+        "{s}"
+    );
+    f.app.handle_event(ch('y'));
+    assert_eq!(f.shared.borrow().actions, [Action::Switch { task_id: 2 }]);
+    assert!(screen(&mut f.app, 300, 24).contains("The rest of the focus moved to task #2"));
+
+    let mut f = fixture();
+    running(&mut f, 1500, Some(1));
+    f.app.handle_event(key(KeyCode::Down));
+    f.app.handle_event(ch('s'));
+    assert!(screen(&mut f.app, 300, 24).contains("Reassign this focus to task #2?"));
+    f.app.handle_event(ch('y'));
+    assert_eq!(
+        f.shared.borrow().actions,
+        [Action::Assign { task_id: Some(2) }]
+    );
+}
+
+#[test]
+fn a_still_reattributes_the_whole_interval_and_says_so() {
+    let mut f = fixture();
+    running(&mut f, 500, Some(1));
+    f.app.handle_event(ch('A'));
+    let s = screen(&mut f.app, 300, 24);
+    assert!(
+        s.contains("re-attributes the whole interval (16m worked so far), not just the rest"),
+        "{s}"
+    );
+    f.app.handle_event(ch('y'));
+    assert_eq!(
+        f.shared.borrow().actions,
+        [Action::Assign { task_id: None }]
+    );
+}
+
+#[test]
+fn completing_the_active_task_keeps_the_timer_and_shows_the_next_steps() {
+    let mut f = fixture();
+    running(&mut f, 500, Some(1));
+    f.app.handle_event(ch(' '));
+    let s = screen(&mut f.app, 300, 24);
+    assert!(
+        s.contains(
+            "press s on another task to move the rest of the focus there, or v to finish early"
+        ),
+        "{s}"
+    );
+    assert!(!s.contains("Task #1 completed ·"), "{s}");
+    f.app.handle_event(ch('y'));
+    assert!(f.shared.borrow().actions.is_empty());
+    // The strip layout shows the whole sentence on one line.
+    let s = screen(&mut f.app, 90, 24);
+    assert!(
+        s.contains("Task #1 completed · s: move the rest to another task · v: finish early"),
+        "{s}"
+    );
+    // The sidebar wraps it but keeps every part.
+    let s = screen(&mut f.app, 100, 24);
+    for part in [
+        "Task #1 completed",
+        "s: move the",
+        "another task",
+        "v: finish",
+        "early",
+    ] {
+        assert!(s.contains(part), "{part}\n{s}");
+    }
+    // The line also fits the smallest terminal.
+    let s = screen(&mut f.app, 40, 12);
+    assert!(s.contains("Task #1 completed"), "{s}");
+
+    // Reopening the task removes the line.
+    f.app.handle_event(ch('1'));
+    let s = screen(&mut f.app, 100, 24);
+    f.app.handle_event(key(KeyCode::Down));
+    f.app.handle_event(key(KeyCode::Down));
+    f.app.handle_event(ch(' '));
+    let s2 = screen(&mut f.app, 100, 24);
+    assert!(!s2.contains("Task #1 completed ·"), "{s}\n{s2}");
+}
+
+#[test]
+fn worked_time_shows_in_the_detail_panel_and_the_wide_list_only() {
+    let mut f = worked_fixture();
+    let s = screen(&mut f.app, 120, 30);
+    assert!(s.contains("Worked: 1h 25m · 3 pomodoros"), "{s}");
+    let row = s.lines().find(|l| l.contains("Write report")).unwrap();
+    assert!(row.contains("Write report · 1h 25m"), "{row}");
+    let none = s.lines().find(|l| l.contains("Fix bug")).unwrap();
+    assert!(!none.contains(" · "), "{none}");
+
+    // The estimate shows as done/planned; a task without work says 0m.
+    f.app.handle_event(ch('j'));
+    assert!(screen(&mut f.app, 120, 30).contains("Worked: 0m"));
+    assert!(!screen(&mut f.app, 120, 30).contains("0 pomodoros"));
+    f.app.handle_event(ch('j'));
+    assert!(screen(&mut f.app, 120, 30).contains("Worked: 1h 25m · 3/4"));
+
+    // Narrow terminals keep the whole title and drop the list marker.
+    let narrow = screen(&mut f.app, 44, 24);
+    let row = narrow.lines().find(|l| l.contains("Write report")).unwrap();
+    assert!(!row.contains("1h 25m"), "{row}");
+    assert!(narrow.contains("Worked: 1h 25m"), "{narrow}");
+}
+
+#[test]
+fn worked_time_marker_never_hides_the_title_at_the_minimum_width() {
+    let mut f = worked_fixture();
+    for (w, h) in [(40, 10), (40, 14), (50, 20)] {
+        let s = screen(&mut f.app, w, h);
+        let row = s.lines().find(|l| l.contains("Write report")).unwrap();
+        assert!(!row.contains("1h 25m"), "{w}x{h}: {row}");
+    }
+}
+
+#[test]
+fn reopening_a_task_reports_its_logged_time() {
+    let mut f = worked_fixture();
+    f.shared.borrow_mut().timer = Some(timer(RunState::Waiting, Phase::Focus, 0, None));
+    f.app.refresh();
+    f.app.handle_event(ch(' '));
+    // Completing moves #1 below the Completed header; click it to reopen.
+    let s = screen(&mut f.app, 120, 30);
+    click(&mut f.app, locate(&s, "Write report"));
+    f.app.handle_event(ch(' '));
+    let s = screen(&mut f.app, 140, 30);
+    assert!(
+        s.contains("Task #1 reopened — 1h 25m already logged"),
+        "{s}"
+    );
+}
+
+#[test]
+fn reopening_a_task_without_logged_time_keeps_the_short_message() {
+    let mut f = fixture();
+    f.shared.borrow_mut().timer = Some(timer(RunState::Waiting, Phase::Focus, 0, None));
+    f.app.refresh();
+    f.app.handle_event(ch(' '));
+    let s = screen(&mut f.app, 120, 30);
+    click(&mut f.app, locate(&s, "Write report"));
+    f.app.handle_event(ch(' '));
+    let s = screen(&mut f.app, 140, 30);
+    assert!(s.contains("Task #1 reopened."), "{s}");
+}
+
+#[test]
+fn stats_show_finished_early_apart_from_completed_focus() {
+    let mut f = fixture();
+    f.app.handle_event(ch('4'));
+    let s = screen(&mut f.app, 100, 24);
+    assert!(
+        s.contains("Finished early: 0 (worked time, not pomodoros)"),
+        "{s}"
+    );
+    assert!(s.contains("Focus completed: 3"), "{s}");
+    f.app.handle_event(ch('b'));
+    let s = screen(&mut f.app, 100, 24);
+    assert!(s.contains("time includes finished early"), "{s}");
+}
+
+#[test]
+fn tasks_help_has_three_common_flows() {
+    let mut f = fixture();
+    f.app.handle_event(ch('?'));
+    let s = screen(&mut f.app, 100, 60);
+    for needle in [
+        "Common flows",
+        "Finished early",
+        "v, then Yes. The time stays as",
+        "Continue on another task",
+        "Select it, press s, then Yes.",
+        "Marked done by mistake",
+        "press Space or x to reopen it.",
+        "Finish the focus early and keep its time",
+    ] {
+        assert!(s.contains(needle), "{needle}\n{s}");
+    }
+    f.app.handle_event(key(KeyCode::Esc));
+    f.app.handle_event(ch('2'));
+    f.app.handle_event(ch('?'));
+    assert!(!screen(&mut f.app, 100, 60).contains("Common flows"));
 }

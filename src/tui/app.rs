@@ -16,6 +16,19 @@ use std::{
     time::{Duration, Instant},
 };
 
+/// Finishes the running or paused focus early in the Tasks tab. Unused in every
+/// tab, and not the other case of a used letter.
+pub(super) const FINISH_KEY: char = 'v';
+
+/// Worked time for messages and panels: `45s`, `12m`, `1h 05m`.
+pub(super) fn worked_text(seconds: i64) -> String {
+    if (1..60).contains(&seconds) {
+        format!("{seconds}s")
+    } else {
+        catalog::compact_duration(seconds)
+    }
+}
+
 const FAST: Duration = Duration::from_secs(1);
 const SLOW: Duration = Duration::from_secs(3);
 const DOUBLE_CLICK: Duration = Duration::from_millis(400);
@@ -63,8 +76,11 @@ pub enum ConfirmAction {
     DeleteTask(Task),
     DeleteNamed(Kind, Named),
     CancelTimer,
+    SkipTimer,
+    FinishEarly,
     CompleteActiveTask(Task),
     ChangeTimerTask(Option<i64>),
+    SwitchTimerTask(i64),
     DiscardForm,
     Quit,
 }
@@ -163,6 +179,8 @@ pub struct App {
     pub(super) confirm: Option<Confirm>,
     pub(super) notice: Option<Notice>,
     pub(super) refresh_error: Option<String>,
+    /// The task of the running focus when it is already completed.
+    pub(super) active_task_completed: Option<i64>,
     pub(super) hits: Hits,
     quit: bool,
     next_fast: Instant,
@@ -231,6 +249,7 @@ impl App {
             confirm: None,
             notice: None,
             refresh_error: None,
+            active_task_completed: None,
             hits: Hits::default(),
             quit: false,
             next_fast: now + FAST,
@@ -312,6 +331,12 @@ impl App {
             }
             Err(error) => self.refresh_error = Some(format!("refresh failed: {error}")),
         }
+        self.active_task_completed = self
+            .active_focus()
+            .and_then(|timer| timer.task_id)
+            .and_then(|id| catalog::show_task(&self.profile, id).ok())
+            .filter(|task| task.status == "completed")
+            .map(|task| task.id);
     }
 
     /// Keep the same row selected by ID, or clamp the old position.
@@ -488,6 +513,11 @@ impl App {
             ConfirmAction::Quit => self.quit = true,
             ConfirmAction::DiscardForm => self.modal = None,
             ConfirmAction::CancelTimer => self.run_action(Action::Cancel),
+            ConfirmAction::SkipTimer => self.run_action(Action::Skip),
+            ConfirmAction::FinishEarly => self.run_action(Action::Finish),
+            ConfirmAction::SwitchTimerTask(task_id) => {
+                self.run_action(Action::Switch { task_id });
+            }
             ConfirmAction::CompleteActiveTask(task) => self.set_task_status(task, "completed"),
             ConfirmAction::ChangeTimerTask(task_id) => self.run_action(Action::Assign { task_id }),
             ConfirmAction::DeleteTask(shown) => {
@@ -809,14 +839,35 @@ impl App {
             KeyCode::Char('n') => self.run_action(Action::Next),
             KeyCode::Char('p') => self.run_action(Action::Pause),
             KeyCode::Char('r') => self.run_action(Action::Resume),
-            KeyCode::Char('S') => self.run_action(Action::Skip),
+            KeyCode::Char(FINISH_KEY) => self.finish_early(),
+            KeyCode::Char('S') => match self.worked_focus() {
+                Some(worked) => self.ask(
+                    format!(
+                        "Skip this focus? The {worked} worked so far will not count in stats. \
+                         To keep it, answer No and press {FINISH_KEY} to finish early."
+                    ),
+                    ConfirmAction::SkipTimer,
+                ),
+                None => self.run_action(Action::Skip),
+            },
             KeyCode::Char('c') => {
                 let active = self
                     .status
                     .as_ref()
                     .is_ok_and(|s| s.timer.state != super::runtime::RunState::Idle);
                 if active {
-                    self.ask("Cancel the current interval?", ConfirmAction::CancelTimer);
+                    let text = match (self.worked_focus(), self.active_focus()) {
+                        (Some(worked), _) => format!(
+                            "Cancel the current interval? The {worked} worked so far will not \
+                             count in stats. To keep it, answer No and press {FINISH_KEY} to \
+                             finish early."
+                        ),
+                        (None, Some(_)) => "Cancel the current interval? Nothing has been \
+                                            worked yet."
+                            .into(),
+                        (None, None) => "Cancel the current interval?".into(),
+                    };
+                    self.ask(text, ConfirmAction::CancelTimer);
                 } else {
                     self.run_action(Action::Cancel);
                 }
@@ -987,7 +1038,11 @@ impl App {
                 .is_some_and(|t| t.task_id == Some(shown.id))
         {
             self.ask(
-                "Complete the active task? Its focus timer will keep running.",
+                format!(
+                    "Complete the active task? Its focus timer will keep running. Afterwards \
+                     press s on another task to move the rest of the focus there, or \
+                     {FINISH_KEY} to finish early."
+                ),
                 ConfirmAction::CompleteActiveTask(shown),
             );
         } else {
@@ -1016,7 +1071,14 @@ impl App {
                     };
                     format!("Task #{} completed. {undo}.", task.id)
                 } else {
-                    format!("Task #{} reopened.", task.id)
+                    match task.focus_seconds {
+                        0 => format!("Task #{} reopened.", task.id),
+                        seconds => format!(
+                            "Task #{} reopened — {} already logged.",
+                            task.id,
+                            worked_text(seconds)
+                        ),
+                    }
                 });
             }
             Err(error) => self.fail(error.to_string()),
@@ -1031,10 +1093,20 @@ impl App {
         match catalog::show_task(&self.profile, shown.id) {
             Ok(task) if task.status == "pending" => match self.active_focus().map(|t| t.task_id) {
                 Some(Some(id)) if id == task.id => self.info("This task is already attached."),
-                Some(Some(_)) => self.ask(
-                    format!("Reassign this focus to task #{}?", task.id),
-                    ConfirmAction::ChangeTimerTask(Some(task.id)),
-                ),
+                Some(Some(current)) => match self.worked_focus() {
+                    Some(worked) => self.ask(
+                        format!(
+                            "Move the rest of this focus to task #{new}? The {worked} worked so \
+                             far stays with task #{current} as worked time.",
+                            new = task.id
+                        ),
+                        ConfirmAction::SwitchTimerTask(task.id),
+                    ),
+                    None => self.ask(
+                        format!("Reassign this focus to task #{}?", task.id),
+                        ConfirmAction::ChangeTimerTask(Some(task.id)),
+                    ),
+                },
                 Some(None) => self.run_action(Action::Assign {
                     task_id: Some(task.id),
                 }),
@@ -1058,10 +1130,45 @@ impl App {
         .then_some(timer)
     }
 
+    /// Time worked in the active focus, or `None` when nothing is worked yet or
+    /// no focus runs.
+    fn worked_focus(&self) -> Option<String> {
+        let elapsed = self.active_focus()?.elapsed();
+        (!elapsed.is_zero()).then(|| worked_text(elapsed.as_secs() as i64))
+    }
+
+    fn finish_early(&mut self) {
+        let Some(timer) = self.active_focus() else {
+            self.fail("No running or paused focus to finish early.");
+            return;
+        };
+        let task = timer.task_id;
+        let Some(worked) = self.worked_focus() else {
+            self.fail("Nothing worked yet. Press c to cancel this focus instead.");
+            return;
+        };
+        let kept = task.map_or("as focus time with no task".into(), |id| {
+            format!("for task #{id}")
+        });
+        self.ask(
+            format!(
+                "Finish this focus early? The {worked} worked so far is kept {kept} and counts \
+                 as worked time, but not as a pomodoro."
+            ),
+            ConfirmAction::FinishEarly,
+        );
+    }
+
     fn clear_timer_task(&mut self) {
         if self.active_focus().is_some_and(|t| t.task_id.is_some()) {
+            let worked = self
+                .worked_focus()
+                .map_or(String::new(), |worked| format!(" ({worked} worked so far)"));
             self.ask(
-                "Remove the task from this focus?",
+                format!(
+                    "Remove the task from this focus? This re-attributes the whole interval{worked}, \
+                     not just the rest. Afterwards s attaches another task to all of it."
+                ),
                 ConfirmAction::ChangeTimerTask(None),
             );
         } else {
@@ -1074,10 +1181,19 @@ impl App {
             Ok(()) => {
                 self.refresh_fast();
                 self.refresh_stats();
+                if matches!(action, Action::Finish | Action::Switch { .. }) {
+                    self.refresh_catalog();
+                }
                 self.info(match action {
                     Action::Start { task_id } => format!("Started task #{task_id}"),
                     Action::Assign { task_id: Some(id) } => format!("Focus assigned to task #{id}"),
                     Action::Assign { task_id: None } => "Task removed from this focus".into(),
+                    Action::Finish => {
+                        "Finished early. The time worked is kept; n starts the break.".into()
+                    }
+                    Action::Switch { task_id } => {
+                        format!("The rest of the focus moved to task #{task_id}")
+                    }
                     Action::Next => "Started the next interval".into(),
                     Action::Pause => "Paused".into(),
                     Action::Resume => "Resumed".into(),
