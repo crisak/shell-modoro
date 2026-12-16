@@ -100,6 +100,15 @@ you quit the TUI.
 | `d` / `w` / `m` | Show the day, week, or month on the Stats tab |
 | `?` / `q` | Show help for the current tab / quit |
 
+The TUI takes its colors from the theme palette, and every color has a word or
+symbol that says the same thing. A task due today is marked in the warning
+color and an overdue task in the alert color, and the task details add
+`due today` or `overdue`. A task past its estimate shows, for example,
+`2/1 (1 over)` in the details. Focus, break and paused intervals have their own
+colors next to their `▶` and `‖` markers, projects and tags have colors, and
+the Stats and Settings values are colored, with on and off also shown as
+`[x] on` and `[ ] off`.
+
 In the task form, use the arrows to choose a due date and enter an optional
 estimate in Pomodoros. New TUI tasks default to **Today**. Select **Project**
 or **Tags** and press `n` to add a name. The new names are saved with the task.
@@ -170,10 +179,13 @@ Completing the active task keeps its focus running. The timer panel then shows
 `Worked: 1h 35m, 3 pomodoros (3/4 estimated)`. The estimate part appears only
 for a task with an estimate. `task show --json` and `task list --json` include
 a `focus_seconds` field with the logged focus time, completed and finished
-early. The TUI task details show the same time, the task list shows it on
-terminals that are at least 64 columns wide, and reopening a task in the TUI
-reports how much time is already logged. The interval that is running is not
-included until it ends.
+early, plus the focus that is running or paused now. The TUI task details show
+the same time, the task list shows it on terminals that are at least 64
+columns wide, and reopening a task in the TUI reports how much time is already
+logged. Reading the time never advances the timer. A focus that has run past
+its duration counts at most its duration, and a running focus is not a
+Pomodoro until it completes. Below one minute the text shows seconds, such as
+`Worked: 45s`.
 
 Each project and tag is recorded when a focus interval starts. If a task has
 multiple tags, its full focus time counts under each tag. Earlier sessions
@@ -214,7 +226,9 @@ shell-modoro config set auto_advance false
 The timer waits for you to start the next interval by default. In Settings,
 turn on **Start next interval automatically** or set `auto_advance` to
 `true` to start the next focus or break automatically. A focus interval
-started automatically has no associated task. In the TUI, select a setting
+started automatically has no associated task. The TUI says when this happens:
+`Auto-started break (auto-advance is on)` or
+`Auto-started focus: no task, s to assign`. In the TUI, select a setting
 to read its description or press `i` for a pop-up. Press `w` to save or
 `Esc` to discard edits.
 
