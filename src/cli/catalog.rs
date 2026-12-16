@@ -25,6 +25,8 @@ enum TaskCommand {
         due: Option<String>,
         #[arg(long)]
         priority: Option<String>,
+        #[arg(long)]
+        estimate: Option<u32>,
     },
     List {
         #[arg(long)]
@@ -63,6 +65,10 @@ enum TaskCommand {
         clear_due: bool,
         #[arg(long)]
         priority: Option<String>,
+        #[arg(long, conflicts_with = "clear_estimate")]
+        estimate: Option<u32>,
+        #[arg(long)]
+        clear_estimate: bool,
     },
     Complete {
         id: i64,
@@ -183,6 +189,7 @@ pub fn task(path: &Path, args: TaskArgs) -> CliResult {
             tags,
             due,
             priority,
+            estimate,
         } => output(
             catalog::add_task(
                 path,
@@ -191,8 +198,14 @@ pub fn task(path: &Path, args: TaskArgs) -> CliResult {
                     description,
                     project_id: project,
                     tag_ids: tags,
-                    due_date: due,
+                    due_date: due
+                        .map(|v| catalog::resolve_due(&v, chrono::Local::now().date_naive()))
+                        .transpose()
+                        .map_err(error)?
+                        .flatten(),
                     priority,
+                    estimate,
+                    ..Default::default()
                 },
             )
             .map_err(error)?,
@@ -213,7 +226,11 @@ pub fn task(path: &Path, args: TaskArgs) -> CliResult {
                     project_id: project,
                     tag_id: tag,
                     priority,
-                    due_date: due,
+                    due_date: due
+                        .map(|v| catalog::resolve_due(&v, chrono::Local::now().date_naive()))
+                        .transpose()
+                        .map_err(error)?
+                        .flatten(),
                 },
             )
             .map_err(error)?,
@@ -230,6 +247,8 @@ pub fn task(path: &Path, args: TaskArgs) -> CliResult {
             due,
             clear_due,
             priority,
+            estimate,
+            clear_estimate,
         } => output(
             catalog::update_task(
                 path,
@@ -250,8 +269,20 @@ pub fn task(path: &Path, args: TaskArgs) -> CliResult {
                     } else {
                         Some(tags)
                     },
-                    due_date: if clear_due { Some(None) } else { due.map(Some) },
+                    due_date: if clear_due {
+                        Some(None)
+                    } else {
+                        due.map(|v| catalog::resolve_due(&v, chrono::Local::now().date_naive()))
+                            .transpose()
+                            .map_err(error)?
+                    },
                     priority,
+                    estimate: if clear_estimate {
+                        Some(None)
+                    } else {
+                        estimate.map(Some)
+                    },
+                    ..Default::default()
                 },
             )
             .map_err(error)?,

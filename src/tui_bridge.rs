@@ -74,6 +74,12 @@ impl Runtime for LiveRuntime {
                 duration: Duration::from_secs(value["duration_seconds"].as_u64().unwrap_or(0)),
                 task_id: value["task_id"].as_i64(),
                 task_name: value["task_name"].as_str().map(str::to_owned),
+                task_estimate: value["task_estimate"]
+                    .as_u64()
+                    .and_then(|n| n.try_into().ok()),
+                task_completed_focus: value["task_completed_focus"]
+                    .as_u64()
+                    .and_then(|n| n.try_into().ok()),
             },
             worker: WorkerView {
                 running,
@@ -96,6 +102,10 @@ impl Runtime for LiveRuntime {
             Action::Resume => ("resume", None, true),
             Action::Cancel => ("cancel", None, false),
             Action::Skip => ("skip", None, false),
+            Action::Assign { task_id } => {
+                session::assign_task(&self.profile, task_id, &now).map_err(message)?;
+                return Ok(());
+            }
         };
         session::command(&self.profile, command, task, &now).map_err(message)?;
         if start_worker {
@@ -136,6 +146,8 @@ impl Runtime for LiveRuntime {
             focus_time: Duration::from_secs(data["focus_seconds"].as_u64().unwrap_or(0)),
             by_project: groups(&data["by_project"]),
             by_tag: groups(&data["by_tag"]),
+            estimates: session::estimate_metrics(&self.profile, period.label(), date, None, None)
+                .map_err(message)?,
         })
     }
 

@@ -1,10 +1,12 @@
 //! Application state and event handling. Reads never write; every mutation
 //! goes through the shared catalog or the [`Runtime`] adapter.
-use super::form::{Form, FormEvent, PRIORITIES, Purpose, STATUSES};
+use super::form::{Form, FormEvent, PRIORITIES, Purpose, STATUSES, task_field as tf};
 use super::runtime::{
     Action, FocusGroup, Palette, Period, Pref, PrefValue, Runtime, Stats, Status,
 };
 use crate::catalog::{self, Kind, Named, Task, TaskFilter, TaskInput, TaskUpdate};
+use crate::timer::Phase;
+use chrono::Local;
 use crossterm::event::{
     Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
@@ -53,7 +55,7 @@ impl Tab {
 
 pub enum Modal {
     Form(Box<Form>),
-    Help,
+    Help { scroll: u16 },
     PreferenceHelp { label: String, description: String },
 }
 
@@ -61,6 +63,8 @@ pub enum ConfirmAction {
     DeleteTask(Task),
     DeleteNamed(Kind, Named),
     CancelTimer,
+    CompleteActiveTask(Task),
+    ChangeTimerTask(Option<i64>),
     DiscardForm,
     Quit,
 }
@@ -83,16 +87,18 @@ pub enum StatsView {
     Overview,
     Projects,
     Tags,
+    Estimates,
 }
 
 impl StatsView {
-    pub const ALL: [Self; 3] = [Self::Overview, Self::Projects, Self::Tags];
+    pub const ALL: [Self; 4] = [Self::Overview, Self::Projects, Self::Tags, Self::Estimates];
 
     pub fn label(self) -> &'static str {
         match self {
             Self::Overview => "Overview",
             Self::Projects => "Projects",
             Self::Tags => "Tags",
+            Self::Estimates => "Estimates",
         }
     }
 
@@ -100,15 +106,26 @@ impl StatsView {
         match self {
             Self::Overview => Self::Projects,
             Self::Projects => Self::Tags,
-            Self::Tags => Self::Overview,
+            Self::Tags => Self::Estimates,
+            Self::Estimates => Self::Overview,
         }
     }
 
     pub fn groups(self, stats: &Stats) -> &[FocusGroup] {
         match self {
-            Self::Overview => &[],
+            Self::Overview | Self::Estimates => &[],
             Self::Projects => &stats.by_project,
             Self::Tags => &stats.by_tag,
+        }
+    }
+
+    fn rows(self, stats: &Stats) -> usize {
+        if self == Self::Estimates && stats.estimates.total.tasks > 0 {
+            1 + stats.estimates.by_project.len()
+                + stats.estimates.by_tag.len()
+                + stats.estimates.by_task.len()
+        } else {
+            self.groups(stats).len()
         }
     }
 }
@@ -119,6 +136,7 @@ pub struct Hits {
     pub tabs: Vec<(Rect, Tab)>,
     /// Inner list area and the first visible row.
     pub list: Option<(Rect, usize)>,
+    pub task_rows: Vec<Option<usize>>,
     pub periods: Vec<(Rect, Period)>,
     pub stats_views: Vec<(Rect, StatsView)>,
     pub fields: Vec<(Rect, usize)>,
@@ -277,13 +295,14 @@ impl App {
             ))
         })();
         match loaded {
-            Ok((tasks, projects, tags)) => {
+            Ok((mut tasks, projects, tags)) => {
                 self.refresh_error = None;
                 let keep = [
                     self.selected_task().map(|t| t.id),
                     self.selected_named(Tab::Projects).map(|n| n.id),
                     self.selected_named(Tab::Tags).map(|n| n.id),
                 ];
+                tasks.sort_by_key(|t| (t.status == "completed", t.id));
                 self.tasks = tasks;
                 self.projects = projects;
                 self.tags = tags;
@@ -352,7 +371,7 @@ impl App {
             Tab::Stats => self
                 .current_stats()
                 .as_ref()
-                .map_or(0, |stats| self.stats_view.groups(stats).len()),
+                .map_or(0, |stats| self.stats_view.rows(stats)),
         }
     }
 
@@ -415,8 +434,16 @@ impl App {
             self.confirm_key(key);
         } else if matches!(self.modal, Some(Modal::Form(_))) {
             self.form_key(key);
+        } else if let Some(Modal::Help { scroll }) = &mut self.modal {
+            match key.code {
+                KeyCode::Down | KeyCode::Char('j') => *scroll = scroll.saturating_add(1),
+                KeyCode::Up | KeyCode::Char('k') => *scroll = scroll.saturating_sub(1),
+                KeyCode::PageDown => *scroll = scroll.saturating_add(5),
+                KeyCode::PageUp => *scroll = scroll.saturating_sub(5),
+                _ => self.modal = None,
+            }
         } else if self.modal.is_some() {
-            self.modal = None; // any key closes help
+            self.modal = None;
         } else {
             self.main_key(key);
         }
@@ -461,6 +488,8 @@ impl App {
             ConfirmAction::Quit => self.quit = true,
             ConfirmAction::DiscardForm => self.modal = None,
             ConfirmAction::CancelTimer => self.run_action(Action::Cancel),
+            ConfirmAction::CompleteActiveTask(task) => self.set_task_status(task, "completed"),
+            ConfirmAction::ChangeTimerTask(task_id) => self.run_action(Action::Assign { task_id }),
             ConfirmAction::DeleteTask(shown) => {
                 let result = self.check_task(&shown).and_then(|()| {
                     catalog::delete_task(&self.profile, shown.id, true).map_err(|e| e.to_string())
@@ -535,17 +564,18 @@ impl App {
         let sql = |e: catalog::Error| e.to_string();
         match form.purpose.clone() {
             Purpose::AddTask => {
+                let (project_id, new_project) = form.project();
+                let (tag_ids, new_tags) = form.tags();
                 let input = TaskInput {
-                    title: form.text_value(0).into(),
-                    description: form.text_value(1).into(),
-                    project_id: form.project_ids[form.selected(2)],
-                    tag_ids: form
-                        .checked_indices(3)
-                        .into_iter()
-                        .map(|i| form.tag_ids[i])
-                        .collect(),
-                    due_date: Some(form.text_value(4).trim().to_string()).filter(|d| !d.is_empty()),
-                    priority: Some(PRIORITIES[form.selected(5)].into()),
+                    title: form.text_value(tf::TITLE).into(),
+                    description: form.text_value(tf::DESCRIPTION).into(),
+                    project_id,
+                    new_project,
+                    tag_ids,
+                    new_tags,
+                    estimate: form.estimate()?,
+                    due_date: form.due()?,
+                    priority: Some(PRIORITIES[form.selected(tf::PRIORITY)].into()),
                 };
                 let task = catalog::add_task(&self.profile, input).map_err(sql)?;
                 self.refresh_catalog();
@@ -615,25 +645,27 @@ impl App {
 
     /// Save the editable snapshot under the catalog's write transaction.
     fn save_task(&mut self, form: &mut Form, original: Task) -> Result<(), String> {
-        let tag_ids: Vec<i64> = form
-            .checked_indices(3)
-            .into_iter()
-            .map(|i| form.tag_ids[i])
-            .collect();
+        let (tag_ids, new_tags) = form.tags();
         let mut old_tags: Vec<i64> = original.tags.iter().map(|t| t.id).collect();
         old_tags.sort_unstable();
-        let mut new_tags = tag_ids.clone();
-        new_tags.sort_unstable();
-        let project = form.project_ids[form.selected(2)];
-        let due = Some(form.text_value(4).trim().to_string()).filter(|d| !d.is_empty());
-        let priority = PRIORITIES[form.selected(5)];
-        let status = STATUSES[form.selected(6)];
+        let mut sorted_tags = tag_ids.clone();
+        sorted_tags.sort_unstable();
+        let (project, new_project) = form.project();
+        let due = form.due()?;
+        let estimate = form.estimate()?;
+        let priority = PRIORITIES[form.selected(tf::PRIORITY)];
+        let status = STATUSES[form.selected(tf::STATUS)];
+        let (title, description) = (form.text_value(tf::TITLE), form.text_value(tf::DESCRIPTION));
         let update = TaskUpdate {
-            title: (form.text_value(0) != original.title).then(|| form.text_value(0).into()),
-            description: (form.text_value(1) != original.description)
-                .then(|| form.text_value(1).into()),
-            project_id: (project != original.project_id).then_some(project),
-            tag_ids: (new_tags != old_tags).then_some(tag_ids),
+            title: (title != original.title).then(|| title.into()),
+            description: (description != original.description).then(|| description.into()),
+            // A new project replaces the ID choice; the catalog rejects both.
+            project_id: (new_project.is_none() && project != original.project_id)
+                .then_some(project),
+            new_project,
+            tag_ids: (sorted_tags != old_tags).then_some(tag_ids),
+            new_tags,
+            estimate: (estimate != original.estimate).then_some(estimate),
             due_date: (due != original.due_date).then_some(due),
             priority: (priority != original.priority).then(|| priority.into()),
             status: (status != original.status).then(|| status.into()),
@@ -641,7 +673,10 @@ impl App {
         let fields_changed = update.title.is_some()
             || update.description.is_some()
             || update.project_id.is_some()
+            || update.new_project.is_some()
             || update.tag_ids.is_some()
+            || !update.new_tags.is_empty()
+            || update.estimate.is_some()
             || update.due_date.is_some()
             || update.priority.is_some()
             || update.status.is_some();
@@ -696,7 +731,7 @@ impl App {
                 return;
             }
             KeyCode::Char('?') => {
-                self.modal = Some(Modal::Help);
+                self.modal = Some(Modal::Help { scroll: 0 });
                 return;
             }
             KeyCode::Tab => {
@@ -737,7 +772,7 @@ impl App {
                 self.refresh_catalog();
             }
             KeyCode::Char('a') => {
-                let form = Form::task(None, &self.projects, &self.tags);
+                let form = Form::task(None, &self.projects, &self.tags, Local::now().date_naive());
                 self.open(form);
             }
             KeyCode::Char('e') | KeyCode::Enter => self.activate(),
@@ -770,6 +805,7 @@ impl App {
                 self.refresh_catalog();
             }
             KeyCode::Char('s') => self.start_selected(),
+            KeyCode::Char('A') => self.clear_timer_task(),
             KeyCode::Char('n') => self.run_action(Action::Next),
             KeyCode::Char('p') => self.run_action(Action::Pause),
             KeyCode::Char('r') => self.run_action(Action::Resume),
@@ -945,13 +981,45 @@ impl App {
         } else {
             "pending"
         };
-        let result = self.check_task(&shown).and_then(|()| {
-            catalog::set_task_status(&self.profile, shown.id, next).map_err(|e| e.to_string())
-        });
+        if next == "completed"
+            && self
+                .active_focus()
+                .is_some_and(|t| t.task_id == Some(shown.id))
+        {
+            self.ask(
+                "Complete the active task? Its focus timer will keep running.",
+                ConfirmAction::CompleteActiveTask(shown),
+            );
+        } else {
+            self.set_task_status(shown, next);
+        }
+    }
+
+    fn set_task_status(&mut self, shown: Task, next: &str) {
+        let result = catalog::update_task_if_unchanged(
+            &self.profile,
+            &shown,
+            TaskUpdate {
+                status: Some(next.into()),
+                ..Default::default()
+            },
+        );
         self.refresh_catalog();
         match result {
-            Ok(task) => self.info(format!("Task #{} is {}", task.id, task.status)),
-            Err(message) => self.fail(message),
+            Ok(task) => {
+                self.select_task(task.id);
+                self.info(if next == "completed" {
+                    let undo = if self.filter.status.as_deref() == Some("pending") {
+                        "Change the status filter with f to find it"
+                    } else {
+                        "Space reopens it"
+                    };
+                    format!("Task #{} completed. {undo}.", task.id)
+                } else {
+                    format!("Task #{} reopened.", task.id)
+                });
+            }
+            Err(error) => self.fail(error.to_string()),
         }
     }
 
@@ -961,11 +1029,43 @@ impl App {
             return;
         };
         match catalog::show_task(&self.profile, shown.id) {
-            Ok(task) if task.status == "pending" => {
-                self.run_action(Action::Start { task_id: task.id });
-            }
-            Ok(task) => self.fail(format!("Task #{} is {}, not pending", task.id, task.status)),
+            Ok(task) if task.status == "pending" => match self.active_focus().map(|t| t.task_id) {
+                Some(Some(id)) if id == task.id => self.info("This task is already attached."),
+                Some(Some(_)) => self.ask(
+                    format!("Reassign this focus to task #{}?", task.id),
+                    ConfirmAction::ChangeTimerTask(Some(task.id)),
+                ),
+                Some(None) => self.run_action(Action::Assign {
+                    task_id: Some(task.id),
+                }),
+                None => self.run_action(Action::Start { task_id: task.id }),
+            },
+            Ok(task) => self.fail(format!(
+                "Reopen task #{} before starting or assigning focus.",
+                task.id
+            )),
             Err(error) => self.fail(format!("Task #{}: {error}", shown.id)),
+        }
+    }
+
+    fn active_focus(&self) -> Option<&super::runtime::TimerView> {
+        let timer = &self.status.as_ref().ok()?.timer;
+        (timer.phase == Some(Phase::Focus)
+            && matches!(
+                timer.state,
+                super::runtime::RunState::Running | super::runtime::RunState::Paused
+            ))
+        .then_some(timer)
+    }
+
+    fn clear_timer_task(&mut self) {
+        if self.active_focus().is_some_and(|t| t.task_id.is_some()) {
+            self.ask(
+                "Remove the task from this focus?",
+                ConfirmAction::ChangeTimerTask(None),
+            );
+        } else {
+            self.info("No active focus has a task attached.");
         }
     }
 
@@ -976,6 +1076,8 @@ impl App {
                 self.refresh_stats();
                 self.info(match action {
                     Action::Start { task_id } => format!("Started task #{task_id}"),
+                    Action::Assign { task_id: Some(id) } => format!("Focus assigned to task #{id}"),
+                    Action::Assign { task_id: None } => "Task removed from this focus".into(),
                     Action::Next => "Started the next interval".into(),
                     Action::Pause => "Paused".into(),
                     Action::Resume => "Resumed".into(),
@@ -992,7 +1094,12 @@ impl App {
         match self.tab {
             Tab::Tasks => match self.selected_task().cloned() {
                 Some(task) => {
-                    let form = Form::task(Some(&task), &self.projects, &self.tags);
+                    let form = Form::task(
+                        Some(&task),
+                        &self.projects,
+                        &self.tags,
+                        Local::now().date_naive(),
+                    );
                     self.open(form);
                 }
                 None => self.fail("No task selected; press a to add one"),
@@ -1050,12 +1157,14 @@ impl App {
             return;
         }
         match &mut self.modal {
-            Some(Modal::Help | Modal::PreferenceHelp { .. }) => self.modal = None,
-            Some(Modal::Form(form)) => {
+            Some(Modal::Help { .. } | Modal::PreferenceHelp { .. }) => self.modal = None,
+            // The name prompt owns the form until it is added or cancelled.
+            Some(Modal::Form(form)) if form.name_prompt.is_none() => {
                 if let Some(&(_, index)) = self.hits.fields.iter().find(|(r, _)| r.contains(pos)) {
                     form.focus = index;
                 }
             }
+            Some(Modal::Form(_)) => {}
             None => self.click_main(pos),
         }
     }
@@ -1080,7 +1189,15 @@ impl App {
         if !area.contains(pos) {
             return;
         }
-        let index = offset + (pos.y - area.y) as usize;
+        let row = offset + (pos.y - area.y) as usize;
+        let index = if self.tab == Tab::Tasks {
+            let Some(Some(index)) = self.hits.task_rows.get(row) else {
+                return;
+            };
+            *index
+        } else {
+            row
+        };
         if index >= self.len(self.tab) {
             return;
         }

@@ -104,3 +104,32 @@ fn human_output_sanitizes_stored_content_and_warns_before_deletion() {
     }
     assert!(run(&["task", "show", "1"]).status.success());
 }
+
+#[test]
+fn estimate_and_due_flags_round_trip() {
+    let dir = tempdir().unwrap();
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_shell-modoro"))
+            .arg("--json")
+            .arg("--data-dir")
+            .arg(dir.path())
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let added = run(&["task", "add", "Test", "--estimate", "4", "--due", "today"]);
+    assert!(added.status.success());
+    let value: serde_json::Value = serde_json::from_slice(&added.stdout).unwrap();
+    assert_eq!(value["data"]["estimate"], 4);
+    assert!(value["data"]["due_date"].is_string());
+    let updated = run(&["task", "update", "1", "--clear-estimate", "--due", "none"]);
+    assert!(updated.status.success());
+    let value: serde_json::Value = serde_json::from_slice(&updated.stdout).unwrap();
+    assert!(value["data"]["estimate"].is_null());
+    assert!(value["data"]["due_date"].is_null());
+    assert!(
+        !run(&["task", "add", "Invalid", "--estimate", "10000"])
+            .status
+            .success()
+    );
+}

@@ -35,6 +35,8 @@ impl Runtime for Mock {
                 remaining: std::time::Duration::from_secs(754),
                 duration: std::time::Duration::from_secs(1500),
                 task_id: Some(1),
+                task_estimate: None,
+                task_completed_focus: None,
                 task_name: Some("Write report".into()),
             }),
             worker: WorkerView {
@@ -110,6 +112,11 @@ struct Fixture {
 }
 
 fn fixture() -> Fixture {
+    fixture_with(|_| {})
+}
+
+/// A fixture whose catalog is adjusted before the app first loads it.
+fn fixture_with(setup: impl FnOnce(&Path)) -> Fixture {
     let dir = tempdir().unwrap();
     let path = dir.path().to_path_buf();
     catalog::add_named(&path, Kind::Project, "Home").unwrap();
@@ -123,6 +130,7 @@ fn fixture() -> Fixture {
         )
         .unwrap();
     }
+    setup(&path);
     let shared = Rc::new(RefCell::new(Shared::default()));
     let app = App::new(&path, Box::new(Mock(shared.clone(), prefs())));
     Fixture {
@@ -200,6 +208,8 @@ fn stats_switches_periods_and_scrolls_breakdowns_in_a_small_terminal() {
     f.app.handle_event(key(KeyCode::End));
     assert!(screen(&mut f.app, 46, 14).contains("Last tag"));
     f.app.handle_event(ch('b'));
+    assert!(screen(&mut f.app, 46, 14).contains("Estimates"));
+    f.app.handle_event(ch('b'));
     assert!(screen(&mut f.app, 46, 14).contains("Focus completed: 3"));
 }
 
@@ -238,6 +248,8 @@ fn small_and_tiny_terminals_do_not_panic() {
 #[test]
 fn navigation_with_arrows_vim_and_tabs() {
     let mut f = fixture();
+    f.shared.borrow_mut().timer = Some(TimerView::default());
+    f.app.refresh();
     f.app.handle_event(ch('j'));
     f.app.handle_event(ch('s'));
     f.app.handle_event(key(KeyCode::Up));
@@ -336,6 +348,8 @@ fn delete_requires_confirmation_and_escape_cancels() {
 #[test]
 fn mouse_selects_tabs_rows_and_double_click_edits() {
     let mut f = fixture();
+    f.shared.borrow_mut().timer = Some(TimerView::default());
+    f.app.refresh();
     let s = screen(&mut f.app, 100, 24);
     click(&mut f.app, locate(&s, "Fix bug"));
     f.app.handle_event(ch('s'));
@@ -348,6 +362,45 @@ fn mouse_selects_tabs_rows_and_double_click_edits() {
     click(&mut f.app, locate(&s, "Projects"));
     assert!(screen(&mut f.app, 100, 24).contains("Projects (1)"));
     assert_eq!(f.app.tab(), Tab::Projects);
+}
+
+#[test]
+fn active_focus_can_be_attached_and_completed_rows_can_be_reopened() {
+    let mut f = fixture();
+    f.shared.borrow_mut().timer = Some(timer(RunState::Running, Phase::Focus, 500, None));
+    f.app.refresh();
+    f.app.handle_event(ch('s'));
+    assert_eq!(
+        f.shared.borrow().actions,
+        [Action::Assign { task_id: Some(1) }]
+    );
+
+    f.shared.borrow_mut().timer = Some(timer(RunState::Running, Phase::Focus, 490, Some(1)));
+    f.app.refresh();
+    f.app.handle_event(ch(' '));
+    assert!(screen(&mut f.app, 100, 24).contains("timer will keep running"));
+    f.app.handle_event(ch('y'));
+    let screen_text = screen(&mut f.app, 100, 24);
+    assert!(screen_text.find("Fix bug").unwrap() < screen_text.find("Completed").unwrap());
+    assert!(screen_text.contains("Space reopens it"));
+    click(&mut f.app, locate(&screen_text, "Completed"));
+    f.app.handle_event(ch(' '));
+    assert_eq!(catalog::show_task(&f.path, 1).unwrap().status, "pending");
+
+    f.app.handle_event(key(KeyCode::Down));
+    f.app.handle_event(ch('s'));
+    assert!(screen(&mut f.app, 100, 24).contains("Reassign this focus"));
+    f.app.handle_event(ch('y'));
+    f.app.handle_event(ch('A'));
+    f.app.handle_event(ch('y'));
+    assert_eq!(
+        f.shared.borrow().actions,
+        [
+            Action::Assign { task_id: Some(1) },
+            Action::Assign { task_id: Some(2) },
+            Action::Assign { task_id: None },
+        ]
+    );
 }
 
 #[test]
@@ -404,6 +457,8 @@ fn timer(state: RunState, phase: Phase, remaining: u64, task: Option<i64>) -> Ti
         duration: std::time::Duration::from_secs(1500),
         task_id: task,
         task_name: task.map(|_| "Hidden task".into()),
+        task_estimate: None,
+        task_completed_focus: None,
     }
 }
 
@@ -516,7 +571,374 @@ fn settings_show_help_and_dirty_feedback() {
     f.app.handle_event(key(KeyCode::Esc));
     // The global help shortcut still works from Settings.
     f.app.handle_event(ch('?'));
-    assert!(screen(&mut f.app, 100, 24).contains("Help (any key closes)"));
+    assert!(screen(&mut f.app, 100, 24).contains("Settings help"));
     // Compact terminal does not panic.
     let _ = screen(&mut f.app, 40, 10);
+}
+
+fn ctrl_s(app: &mut App) {
+    app.handle_event(Event::Key(KeyEvent::new(
+        KeyCode::Char('s'),
+        KeyModifiers::CONTROL,
+    )));
+}
+fn press(app: &mut App, code: KeyCode, times: usize) {
+    for _ in 0..times {
+        app.handle_event(key(code));
+    }
+}
+fn names(path: &Path, kind: Kind) -> Vec<String> {
+    let mut names: Vec<String> = catalog::list_named(path, kind)
+        .unwrap()
+        .into_iter()
+        .map(|n| n.name)
+        .collect();
+    names.sort();
+    names
+}
+fn today() -> chrono::NaiveDate {
+    chrono::Local::now().date_naive()
+}
+// Task form focus order: Title, Description, Project, Tags, Due, Estimate,
+// Priority, Status.
+const PROJECT: usize = 2;
+const TAGS: usize = 3;
+const DUE: usize = 4;
+const ESTIMATE: usize = 5;
+
+#[test]
+fn task_form_creates_new_project_and_tags_only_when_the_task_saves() {
+    let mut f = fixture_with(|path| {
+        catalog::add_named(path, Kind::Tag, "bug").unwrap();
+    });
+    f.app.handle_event(ch('a'));
+    type_text(&mut f.app, "Ship it");
+    press(&mut f.app, KeyCode::Tab, PROJECT);
+    let offered = screen(&mut f.app, 100, 24);
+    assert!(offered.contains("n: new"), "{offered}");
+    f.app.handle_event(ch('n'));
+    type_text(&mut f.app, "Fresh");
+    let prompt = screen(&mut f.app, 100, 24);
+    assert!(prompt.contains("New project: Fresh"), "{prompt}");
+    f.app.handle_event(key(KeyCode::Enter));
+    let selected = screen(&mut f.app, 100, 24);
+    assert!(selected.contains("< Fresh (new) >"), "{selected}");
+    assert!(!selected.contains("New project:"), "{selected}");
+
+    // Tags: check an existing one, add two new ones, and repeat a name.
+    f.app.handle_event(key(KeyCode::Tab));
+    f.app.handle_event(ch(' '));
+    for name in ["urgent", "later", "urgent"] {
+        f.app.handle_event(ch('n'));
+        type_text(&mut f.app, name);
+        f.app.handle_event(key(KeyCode::Enter));
+    }
+    let tags = screen(&mut f.app, 100, 24);
+    assert!(tags.contains("[x]bug"), "{tags}");
+    assert_eq!(tags.matches("urgent (new)").count(), 1, "{tags}");
+    // Nothing is written before the task is saved.
+    assert_eq!(names(&f.path, Kind::Project), ["Home"]);
+    assert_eq!(names(&f.path, Kind::Tag), ["bug"]);
+
+    ctrl_s(&mut f.app);
+    let task = catalog::show_task(&f.path, 3).unwrap();
+    assert_eq!(task.title, "Ship it");
+    assert_eq!(names(&f.path, Kind::Project), ["Fresh", "Home"]);
+    assert_eq!(names(&f.path, Kind::Tag), ["bug", "later", "urgent"]);
+    let mut tag_names: Vec<_> = task.tags.iter().map(|t| t.name.as_str()).collect();
+    tag_names.sort_unstable();
+    assert_eq!(tag_names, ["bug", "later", "urgent"]);
+    assert!(task.project_id.is_some());
+}
+
+#[test]
+fn identical_names_reuse_existing_entries_and_differing_case_is_new() {
+    let mut f = fixture();
+    f.app.handle_event(ch('a'));
+    type_text(&mut f.app, "Case");
+    press(&mut f.app, KeyCode::Tab, PROJECT);
+    f.app.handle_event(ch('n'));
+    type_text(&mut f.app, "Home");
+    f.app.handle_event(key(KeyCode::Enter));
+    let reused = screen(&mut f.app, 100, 24);
+    assert!(
+        reused.contains("< Home >") && !reused.contains("Home (new)"),
+        "{reused}"
+    );
+    f.app.handle_event(ch('n'));
+    type_text(&mut f.app, "home");
+    f.app.handle_event(key(KeyCode::Enter));
+    assert!(screen(&mut f.app, 100, 24).contains("< home (new) >"));
+    // An empty name is refused inside the prompt.
+    f.app.handle_event(ch('n'));
+    f.app.handle_event(key(KeyCode::Enter));
+    let empty = screen(&mut f.app, 100, 24);
+    assert!(
+        empty.contains("enter a name") && empty.contains("New project:"),
+        "{empty}"
+    );
+    f.app.handle_event(key(KeyCode::Esc));
+    ctrl_s(&mut f.app);
+    assert_eq!(names(&f.path, Kind::Project), ["Home", "home"]);
+}
+
+#[test]
+fn cancelling_the_prompt_or_form_keeps_values_and_writes_nothing() {
+    let mut f = fixture();
+    f.app.handle_event(ch('a'));
+    type_text(&mut f.app, "Keep me");
+    press(&mut f.app, KeyCode::Tab, PROJECT);
+    f.app.handle_event(ch('n'));
+    type_text(&mut f.app, "Temp");
+    f.app.handle_event(key(KeyCode::Esc));
+    let after = screen(&mut f.app, 100, 24);
+    assert!(
+        after.contains("Add task") && after.contains("Keep me"),
+        "{after}"
+    );
+    assert!(
+        !after.contains("Temp") && !after.contains("New project:"),
+        "{after}"
+    );
+    // A second Escape asks about the form, and discarding saves nothing.
+    f.app.handle_event(ch('n'));
+    type_text(&mut f.app, "Temp");
+    f.app.handle_event(key(KeyCode::Enter));
+    f.app.handle_event(key(KeyCode::Esc));
+    assert!(screen(&mut f.app, 100, 24).contains("Discard your changes?"));
+    f.app.handle_event(ch('y'));
+    assert!(!screen(&mut f.app, 100, 24).contains("Add task"));
+    assert_eq!(names(&f.path, Kind::Project), ["Home"]);
+    assert_eq!(
+        catalog::list_tasks(&f.path, &Default::default())
+            .unwrap()
+            .len(),
+        2
+    );
+}
+
+#[test]
+fn edit_form_preserves_values_and_saves_only_what_changed() {
+    let mut f = fixture_with(|path| {
+        let tag = catalog::add_named(path, Kind::Tag, "bug").unwrap();
+        catalog::update_task(
+            path,
+            1,
+            TaskUpdate {
+                project_id: Some(Some(1)),
+                tag_ids: Some(vec![tag.id]),
+                due_date: Some(Some("2030-01-02".into())),
+                estimate: Some(Some(3)),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    });
+    f.app.handle_event(ch('e'));
+    let form = screen(&mut f.app, 100, 24);
+    assert!(form.contains("Custom: 2030-01-02"), "{form}");
+    assert!(
+        form.contains("Estimated pomodoros") && form.contains("3"),
+        "{form}"
+    );
+    // Saving untouched changes nothing.
+    ctrl_s(&mut f.app);
+    assert!(screen(&mut f.app, 100, 24).contains("No changes"));
+
+    f.app.handle_event(ch('e'));
+    press(&mut f.app, KeyCode::Tab, TAGS);
+    f.app.handle_event(ch('n'));
+    type_text(&mut f.app, "fresh");
+    f.app.handle_event(key(KeyCode::Enter));
+    ctrl_s(&mut f.app);
+    let task = catalog::show_task(&f.path, 1).unwrap();
+    assert_eq!(task.title, "Write report");
+    assert_eq!(task.project_id, Some(1));
+    assert_eq!(task.due_date.as_deref(), Some("2030-01-02"));
+    assert_eq!(task.estimate, Some(3));
+    let mut tag_names: Vec<_> = task.tags.iter().map(|t| t.name.as_str()).collect();
+    tag_names.sort_unstable();
+    assert_eq!(tag_names, ["bug", "fresh"]);
+
+    // A task without a due date keeps none, and a new project replaces the old.
+    f.app.handle_event(ch('j'));
+    f.app.handle_event(ch('e'));
+    assert!(screen(&mut f.app, 100, 24).contains("< No date >"));
+    press(&mut f.app, KeyCode::Tab, PROJECT);
+    f.app.handle_event(ch('n'));
+    type_text(&mut f.app, "Work");
+    f.app.handle_event(key(KeyCode::Enter));
+    ctrl_s(&mut f.app);
+    let second = catalog::show_task(&f.path, 2).unwrap();
+    assert_eq!(second.due_date, None);
+    assert_eq!(names(&f.path, Kind::Project), ["Home", "Work"]);
+    assert!(second.project_id.is_some());
+}
+
+#[test]
+fn estimate_accepts_one_to_9999_and_blank_clears() {
+    let mut f = fixture_with(|path| {
+        catalog::update_task(
+            path,
+            1,
+            TaskUpdate {
+                estimate: Some(Some(4)),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    });
+    f.app.handle_event(ch('e'));
+    press(&mut f.app, KeyCode::Tab, ESTIMATE);
+    for bad in ["0", "10000", "abc"] {
+        f.app.handle_event(Event::Key(KeyEvent::new(
+            KeyCode::Char('u'),
+            KeyModifiers::CONTROL,
+        )));
+        type_text(&mut f.app, bad);
+        ctrl_s(&mut f.app);
+        let shown = screen(&mut f.app, 100, 24);
+        assert!(shown.contains("from 1 to 9999"), "{bad}: {shown}");
+        assert_eq!(catalog::show_task(&f.path, 1).unwrap().estimate, Some(4));
+    }
+    f.app.handle_event(Event::Key(KeyEvent::new(
+        KeyCode::Char('u'),
+        KeyModifiers::CONTROL,
+    )));
+    type_text(&mut f.app, "9999");
+    ctrl_s(&mut f.app);
+    assert_eq!(catalog::show_task(&f.path, 1).unwrap().estimate, Some(9999));
+    f.app.handle_event(ch('e'));
+    press(&mut f.app, KeyCode::Tab, ESTIMATE);
+    press(&mut f.app, KeyCode::Backspace, 4);
+    ctrl_s(&mut f.app);
+    assert_eq!(catalog::show_task(&f.path, 1).unwrap().estimate, None);
+}
+
+#[test]
+fn due_chooser_shows_exact_dates_and_defaults_to_today_for_new_tasks() {
+    let mut f = fixture();
+    f.app.handle_event(ch('a'));
+    let day = today();
+    let resolved = |spec: &str| catalog::resolve_due(spec, day).unwrap().unwrap();
+    let form = screen(&mut f.app, 100, 24);
+    assert!(
+        form.contains(&format!("< Today  {} >", resolved("today"))),
+        "{form}"
+    );
+    press(&mut f.app, KeyCode::Tab, DUE);
+    for (name, spec) in [
+        ("Tomorrow", "tomorrow"),
+        ("+1 week", "+1w"),
+        ("+1 month", "+1m"),
+    ] {
+        f.app.handle_event(key(KeyCode::Right));
+        let shown = screen(&mut f.app, 100, 24);
+        assert!(
+            shown.contains(&format!("< {name}  {} >", resolved(spec))),
+            "{shown}"
+        );
+    }
+    f.app.handle_event(key(KeyCode::Right));
+    assert!(screen(&mut f.app, 100, 24).contains("< No date >"));
+    f.app.handle_event(key(KeyCode::Right));
+    type_text(&mut f.app, "2031-02-30");
+    assert!(screen(&mut f.app, 100, 24).contains("Custom: 2031-02-30"));
+    // Letters are not date characters.
+    type_text(&mut f.app, "x");
+    assert!(screen(&mut f.app, 100, 24).contains("Custom: 2031-02-30 "));
+    press(&mut f.app, KeyCode::BackTab, DUE);
+    type_text(&mut f.app, "Dated");
+    ctrl_s(&mut f.app);
+    assert!(screen(&mut f.app, 100, 24).contains("invalid calendar date"));
+}
+
+#[test]
+fn due_chooser_saves_presets_none_and_custom_dates() {
+    let mut f = fixture();
+    let day = today();
+    // Default for a new task is today.
+    f.app.handle_event(ch('a'));
+    type_text(&mut f.app, "Default");
+    ctrl_s(&mut f.app);
+    let due = catalog::show_task(&f.path, 3).unwrap().due_date;
+    assert!(
+        due == catalog::resolve_due("today", day).unwrap()
+            || due == catalog::resolve_due("today", today()).unwrap()
+    );
+    // No date, then a custom date.
+    f.app.handle_event(ch('a'));
+    type_text(&mut f.app, "Nodate");
+    press(&mut f.app, KeyCode::Tab, DUE);
+    // Left from Today wraps to Custom, then No date.
+    press(&mut f.app, KeyCode::Left, 2);
+    assert!(screen(&mut f.app, 100, 24).contains("< No date >"));
+    ctrl_s(&mut f.app);
+    assert_eq!(catalog::show_task(&f.path, 4).unwrap().due_date, None);
+    f.app.handle_event(ch('a'));
+    type_text(&mut f.app, "Custom");
+    press(&mut f.app, KeyCode::Tab, DUE);
+    type_text(&mut f.app, "2031-02-03");
+    ctrl_s(&mut f.app);
+    assert_eq!(
+        catalog::show_task(&f.path, 5).unwrap().due_date.as_deref(),
+        Some("2031-02-03")
+    );
+}
+
+#[test]
+fn form_fits_small_terminals_and_keeps_the_focused_row_visible() {
+    let mut f = fixture();
+    f.app.handle_event(ch('e'));
+    for (w, h) in [(40, 10), (46, 14), (60, 16), (100, 24)] {
+        let top = screen(&mut f.app, w, h);
+        assert!(
+            top.contains("Title") && top.contains("Esc cancel"),
+            "{w}x{h}\n{top}"
+        );
+        assert!(
+            top.contains("Due date") && top.contains("< No date >"),
+            "{w}x{h}\n{top}"
+        );
+    }
+    // At the smallest size the last field scrolls into view.
+    press(&mut f.app, KeyCode::BackTab, 1);
+    let last = screen(&mut f.app, 40, 10);
+    assert!(last.contains("Status"), "{last}");
+    // The new-name offer shows on a focused row, and the prompt fits.
+    f.app.handle_event(key(KeyCode::Tab));
+    press(&mut f.app, KeyCode::Tab, PROJECT);
+    let project = screen(&mut f.app, 40, 10);
+    assert!(
+        project.contains("n: new") && project.contains("Project"),
+        "{project}"
+    );
+    f.app.handle_event(ch('n'));
+    type_text(&mut f.app, "Tiny");
+    let prompt = screen(&mut f.app, 40, 10);
+    assert!(
+        prompt.contains("New project: Tiny") && prompt.contains("Enter add"),
+        "{prompt}"
+    );
+}
+
+#[test]
+fn clicking_form_rows_still_moves_focus_but_not_under_the_prompt() {
+    let mut f = fixture();
+    f.app.handle_event(ch('a'));
+    type_text(&mut f.app, "Clicky");
+    let form = screen(&mut f.app, 100, 24);
+    let (x, y) = locate(&form, "Estimated pomodoros");
+    click(&mut f.app, (x + 2, y));
+    type_text(&mut f.app, "5");
+    press(&mut f.app, KeyCode::BackTab, ESTIMATE - PROJECT);
+    f.app.handle_event(ch('n'));
+    click(&mut f.app, (x + 2, y));
+    type_text(&mut f.app, "Via prompt");
+    assert!(screen(&mut f.app, 100, 24).contains("New project: Via prompt"));
+    f.app.handle_event(key(KeyCode::Enter));
+    ctrl_s(&mut f.app);
+    let task = catalog::show_task(&f.path, 3).unwrap();
+    assert_eq!(task.estimate, Some(5));
+    assert_eq!(names(&f.path, Kind::Project), ["Home", "Via prompt"]);
 }

@@ -14,6 +14,78 @@ fn clock(wall: i64, boot: i64, mono: i64, id: &str) -> Clock {
         boot_id: id.into(),
     }
 }
+
+#[test]
+fn estimate_report_counts_all_focus_for_tasks_completed_in_the_period() {
+    use chrono::{Local, TimeZone};
+    use shell_modoro::catalog::{self, TaskInput};
+
+    let dir = tempfile::tempdir().unwrap();
+    let profile = dir.path();
+    let noon = Local
+        .with_ymd_and_hms(2026, 6, 15, 12, 0, 0)
+        .single()
+        .unwrap();
+    let start = clock(noon.timestamp_millis(), 1000, 1000, "a");
+    let end = clock(start.wall_ms + 61_000, 62_000, 62_000, "a");
+    let task = catalog::add_task(
+        profile,
+        TaskInput {
+            title: "Plan".into(),
+            new_project: Some("Project".into()),
+            new_tags: vec!["First".into(), "Second".into()],
+            estimate: Some(2),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    session::set_preference(profile, "focus_minutes", Some("1")).unwrap();
+    session::command(profile, "start", Some(task.id), &start).unwrap();
+    assert_eq!(
+        session::status(profile, &start).unwrap()["task_estimate"],
+        2
+    );
+    session::tick(profile, &end).unwrap();
+    let day = noon.date_naive().succ_opt().unwrap();
+    let completed = catalog::set_task_status(profile, task.id, "completed").unwrap();
+    assert!(completed.completed_at_ms.is_some());
+    storage::open_writable(profile)
+        .unwrap()
+        .execute(
+            "UPDATE tasks SET completed_at_ms=?1 WHERE id=?2",
+            (end.wall_ms + 86_400_000, task.id),
+        )
+        .unwrap();
+    let report = session::estimate_metrics(profile, "day", day, None, None).unwrap();
+    assert_eq!(
+        (
+            report.total.tasks,
+            report.total.actual,
+            report.total.estimated
+        ),
+        (1, 1, 2)
+    );
+    assert_eq!((report.total.delta(), report.total.percent()), (-1, -50.0));
+    assert_eq!(report.by_project[0].name.as_deref(), Some("Project"));
+    assert_eq!(report.by_tag.len(), 2);
+    assert!(report.by_tag.iter().all(|tag| tag.totals.actual == 1));
+    assert_eq!(report.by_task[0].id, task.id);
+    assert_eq!(
+        session::estimate_metrics(profile, "day", noon.date_naive(), None, None)
+            .unwrap()
+            .total
+            .tasks,
+        0
+    );
+    catalog::set_task_status(profile, task.id, "pending").unwrap();
+    assert_eq!(
+        session::estimate_metrics(profile, "day", day, None, None)
+            .unwrap()
+            .total
+            .tasks,
+        0
+    );
+}
 #[test]
 fn reads_do_not_initialize_or_complete() {
     let dir = tempfile::tempdir().unwrap();
@@ -326,4 +398,121 @@ fn waiting_timer_clears_snapshot_ids() {
         )
         .unwrap();
     assert_eq!(state, ("waiting".to_string(), None, None));
+}
+
+#[test]
+fn assignment_replaces_snapshots_without_changing_elapsed_or_history() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path();
+    let db = storage::open_writable(p).unwrap();
+    db.execute_batch("INSERT INTO projects(name) VALUES('First'),('Second'); INSERT INTO tasks(title,project_id) VALUES('One',1),('Two',2); INSERT INTO tags(name) VALUES('Alpha'),('Beta'); INSERT INTO task_tags(task_id,tag_id) VALUES(1,1),(2,2);").unwrap();
+    drop(db);
+    let at = |seconds: i64| {
+        clock(
+            1_000_000 + seconds * 1000,
+            1000 + seconds * 1000,
+            1000 + seconds * 1000,
+            "a",
+        )
+    };
+    session::set_preference(p, "focus_minutes", Some("1")).unwrap();
+    session::command(p, "start", Some(1), &at(0)).unwrap();
+    session::command(p, "cancel", None, &at(5)).unwrap();
+    let previous = session::history(p, &HistoryFilter::default(), None).unwrap();
+    session::command(p, "start", None, &at(10)).unwrap();
+    assert_eq!(
+        session::assign_task(p, Some(1), &at(20)).unwrap()["remaining_seconds"],
+        50
+    );
+    session::command(p, "pause", None, &at(25)).unwrap();
+    assert_eq!(
+        session::assign_task(p, Some(2), &at(30)).unwrap()["remaining_seconds"],
+        45
+    );
+    session::assign_task(p, None, &at(31)).unwrap();
+    session::assign_task(p, Some(2), &at(32)).unwrap();
+    session::command(p, "resume", None, &at(35)).unwrap();
+    session::command(p, "cancel", None, &at(40)).unwrap();
+    let history = session::history(p, &HistoryFilter::default(), None).unwrap();
+    let current = history.iter().find(|h| h["task_id"] == 2).unwrap();
+    assert_eq!(current["elapsed_seconds"], 20);
+    assert_eq!(current["project_name"], "Second");
+    assert!(history.contains(&previous[0]));
+    let db = storage::open_read_only(p).unwrap();
+    let tags: Vec<String> = db
+        .prepare("SELECT name FROM session_tags WHERE session_id=?1")
+        .unwrap()
+        .query_map([current["id"].as_i64().unwrap()], |r| r.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(tags, vec!["Beta"]);
+}
+
+#[test]
+fn assignment_rejects_invalid_targets_and_reconciles_boundaries() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path();
+    let db = storage::open_writable(p).unwrap();
+    db.execute_batch(
+        "INSERT INTO tasks(title,status) VALUES('Open','pending'),('Done','completed');",
+    )
+    .unwrap();
+    drop(db);
+    let at = |seconds: i64| {
+        clock(
+            1_000_000 + seconds * 1000,
+            1000 + seconds * 1000,
+            1000 + seconds * 1000,
+            "a",
+        )
+    };
+    session::set_preference(p, "focus_minutes", Some("1")).unwrap();
+    assert!(session::assign_task(p, Some(1), &at(0)).is_err());
+    session::command(p, "start", Some(1), &at(0)).unwrap();
+    assert!(session::assign_task(p, Some(999), &at(1)).is_err());
+    assert!(
+        session::assign_task(p, Some(2), &at(1))
+            .unwrap_err()
+            .to_string()
+            .contains("reopen")
+    );
+    let db = storage::open_writable(p).unwrap();
+    db.execute("UPDATE tasks SET status='completed' WHERE id=1", [])
+        .unwrap();
+    drop(db);
+    assert!(
+        session::assign_task(p, Some(1), &at(2))
+            .unwrap_err()
+            .to_string()
+            .contains("reopen")
+    );
+    assert!(
+        session::assign_task(p, None, &at(60))
+            .unwrap_err()
+            .to_string()
+            .contains("timer_conflict")
+    );
+    let history = session::history(p, &HistoryFilter::default(), None).unwrap();
+    assert_eq!(history.len(), 1);
+    assert_eq!(history[0]["task_id"], 1);
+    assert_eq!(history[0]["elapsed_seconds"], 60);
+    session::command(p, "start", None, &at(61)).unwrap();
+    assert!(session::assign_task(p, None, &at(62)).is_err());
+}
+
+#[test]
+fn assignment_reconciles_reboot_before_replacing_snapshot() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path();
+    let db = storage::open_writable(p).unwrap();
+    db.execute("INSERT INTO tasks(title) VALUES('Task')", [])
+        .unwrap();
+    drop(db);
+    session::set_preference(p, "interruption", Some("pause")).unwrap();
+    session::command(p, "start", None, &clock(1_000_000, 1000, 1000, "a")).unwrap();
+    let state = session::assign_task(p, Some(1), &clock(1_010_000, 1000, 1000, "b")).unwrap();
+    assert_eq!(state["status"], "paused");
+    assert_eq!(state["task_id"], 1);
+    assert_eq!(state["remaining_seconds"], 1500);
 }

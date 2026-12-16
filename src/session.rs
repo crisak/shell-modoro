@@ -320,6 +320,27 @@ fn segment(db: &Connection, r: &Row, now: &Clock, ms: i64) -> Result<(), Error> 
     }
     Ok(())
 }
+fn replace_task_snapshot(db: &Connection, task: Option<i64>) -> Result<(), Error> {
+    let info = if let Some(id) = task {
+        let row = db.query_row("SELECT t.title,t.project_id,p.name,t.status FROM tasks t LEFT JOIN projects p ON p.id=t.project_id WHERE t.id=?1", [id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<i64>>(1)?, r.get::<_, Option<String>>(2)?, r.get::<_, String>(3)?))).optional()?.ok_or_else(|| Error("task does not exist".into()))?;
+        if row.3 == "completed" {
+            return Err(Error(
+                "task is completed; reopen it before assigning it".into(),
+            ));
+        }
+        Some((row.0, row.1, row.2))
+    } else {
+        None
+    };
+    db.execute("DELETE FROM timer_tags", [])?;
+    if let Some(id) = task {
+        db.execute("INSERT INTO timer_tags(id,name) SELECT tags.id,tags.name FROM tags JOIN task_tags ON tags.id=task_tags.tag_id WHERE task_tags.task_id=?1", [id])?;
+    }
+    let (name, project, project_name) =
+        info.map_or((None, None, None), |(n, p, pn)| (Some(n), p, pn));
+    db.execute("UPDATE timer_state SET task_id=?1,task_name=?2,project_id=?3,project_name=?4,snapshot_task_id=?1,snapshot_project_id=?3 WHERE singleton=1", params![task,name,project,project_name])?;
+    Ok(())
+}
 fn begin(db: &Connection, now: &Clock, task: Option<i64>) -> Result<(), Error> {
     let r = load(db)?;
     let p = preferences_db(db)?;
@@ -332,22 +353,15 @@ fn begin(db: &Connection, now: &Clock, task: Option<i64>) -> Result<(), Error> {
     if next != Phase::Focus && task.is_some() {
         return Err(Error("a task can only be assigned to focus".into()));
     }
-    let info = if let Some(id) = task {
-        Some(db.query_row("SELECT t.title,t.project_id,p.name FROM tasks t LEFT JOIN projects p ON p.id=t.project_id WHERE t.id=?1 AND t.status='pending'",[id],|r| Ok((r.get::<_,String>(0)?,r.get::<_,Option<i64>>(1)?,r.get::<_,Option<String>>(2)?))).optional()?.ok_or_else(|| Error("task does not exist or is completed".into()))?)
-    } else {
-        None
-    };
     let t = s
         .start(next, &settings(&p)?)
         .map_err(|e| Error(e.to_string()))?;
     db.execute("DELETE FROM timer_segments", [])?;
-    db.execute("DELETE FROM timer_tags", [])?;
-    if let Some(id) = task {
-        db.execute("INSERT INTO timer_tags(id,name) SELECT tags.id,tags.name FROM tags JOIN task_tags ON tags.id=task_tags.tag_id WHERE task_tags.task_id=?1", [id])?;
-    }
-    let (name, project, project_name) =
-        info.map_or((None, None, None), |(n, p, pn)| (Some(n), p, pn));
-    db.execute("UPDATE timer_state SET task_id=?1,task_name=?2,project_id=?3,project_name=?4,started_wall_ms=?5,accumulated_ms=0,snapshot_task_id=?1,snapshot_project_id=?3 WHERE singleton=1",params![task,name,project,project_name,now.wall_ms])?;
+    replace_task_snapshot(db, task)?;
+    db.execute(
+        "UPDATE timer_state SET started_wall_ms=?1,accumulated_ms=0 WHERE singleton=1",
+        [now.wall_ms],
+    )?;
     store_state(db, t.state, now, &p["interruption"])
 }
 fn finish(
@@ -523,7 +537,7 @@ pub fn next_wakeup(path: &Path, now: &Clock) -> Result<Option<Duration>, Error> 
 pub fn status(path: &Path, now: &Clock) -> Result<Value, Error> {
     if !storage::database_path(path).exists() {
         return Ok(
-            json!({"status":"idle","phase":null,"remaining_seconds":0,"duration_seconds":0,"task_id":null,"task_name":null,"bar_enabled":true}),
+            json!({"status":"idle","phase":null,"remaining_seconds":0,"duration_seconds":0,"task_id":null,"task_name":null,"task_estimate":null,"task_completed_focus":null,"bar_enabled":true}),
         );
     }
     let db = storage::open_read_only(path)?;
@@ -542,8 +556,26 @@ pub fn status(path: &Path, now: &Clock) -> Result<Value, Error> {
     } else {
         &r.status
     };
+    let mut progress: Option<(Option<u32>, u32)> = None;
+    if let Some(task_id) = r.task {
+        let version: i64 = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
+        if version >= 5 {
+            progress = db
+                .query_row(
+                    "SELECT estimate,(SELECT count(*) FROM sessions
+                 WHERE snapshot_task_id=t.id AND phase='focus' AND outcome='completed')
+                 FROM tasks t WHERE id=?1",
+                    [task_id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()?;
+        }
+    }
     Ok(
-        json!({"status":projected_status,"phase":r.phase,"remaining_seconds":(left+999)/1000,"duration_seconds":r.duration/1000,"task_id":r.task,"task_name":r.task_name,"bar_enabled":bar_enabled}),
+        json!({"status":projected_status,"phase":r.phase,"remaining_seconds":(left+999)/1000,"duration_seconds":r.duration/1000,"task_id":r.task,"task_name":r.task_name,
+            "task_estimate":progress.and_then(|(estimate, _)| estimate),
+            "task_completed_focus":progress.map(|(_, count)| count),
+            "bar_enabled":bar_enabled}),
     )
 }
 
@@ -614,6 +646,27 @@ pub fn command(path: &Path, cmd: &str, task: Option<i64>, now: &Clock) -> Result
     status(path, now)
 }
 
+pub fn assign_task(path: &Path, task: Option<i64>, now: &Clock) -> Result<Value, Error> {
+    let mut db = storage::open_writable(path)?;
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    if complete_if_due(&tx, now)? {
+        tx.commit()?;
+        return Err(Error(
+            "timer_conflict: previous interval completed; requested command was not applied".into(),
+        ));
+    }
+    recover_paused_on_reboot(&tx, now)?;
+    let r = load(&tx)?;
+    if !matches!(r.status.as_str(), "running" | "paused") || r.phase.as_deref() != Some("focus") {
+        return Err(Error(
+            "a task can only be assigned to a running or paused focus".into(),
+        ));
+    }
+    replace_task_snapshot(&tx, task)?;
+    tx.commit()?;
+    status(path, now)
+}
+
 #[derive(Debug, Default, Clone)]
 pub struct HistoryFilter {
     pub task_id: Option<i64>,
@@ -630,13 +683,14 @@ pub fn history(path: &Path, filter: &HistoryFilter, id: Option<i64>) -> Result<V
     let values=q.query_map(params![filter.task_id,filter.project_id,filter.phase,filter.outcome,id],|r|Ok(json!({"id":r.get::<_,i64>(0)?,"task_id":r.get::<_,Option<i64>>(1)?,"project_id":r.get::<_,Option<i64>>(2)?,"task_name":r.get::<_,Option<String>>(3)?,"project_name":r.get::<_,Option<String>>(4)?,"phase":r.get::<_,String>(5)?,"outcome":r.get::<_,String>(6)?,"duration_seconds":r.get::<_,i64>(7)?/1000,"elapsed_seconds":r.get::<_,i64>(8)?/1000,"started_at_ms":r.get::<_,i64>(9)?,"ended_at_ms":r.get::<_,i64>(10)?})))?.collect::<Result<Vec<_>,_>>()?;
     Ok(values)
 }
-/// Metrics count completions on their local end date and attribute focus time by segment.
-pub fn metrics(
-    path: &Path,
-    period: &str,
-    date: chrono::NaiveDate,
-    filter: &HistoryFilter,
-) -> Result<Value, Error> {
+struct PeriodBounds {
+    start: chrono::NaiveDate,
+    end: chrono::NaiveDate,
+    from: i64,
+    to: i64,
+}
+
+fn period_bounds(period: &str, date: chrono::NaiveDate) -> Result<PeriodBounds, Error> {
     use chrono::{Datelike, Duration as Days, Local, TimeZone};
     let start = match period {
         "day" => date,
@@ -674,7 +728,27 @@ pub fn metrics(
         }
         Err(Error("No local time exists near this date.".into()))
     };
-    let (from, to) = (boundary(start)?, boundary(end)?);
+    Ok(PeriodBounds {
+        start,
+        end,
+        from: boundary(start)?,
+        to: boundary(end)?,
+    })
+}
+
+/// Metrics count completions on their local end date and attribute focus time by segment.
+pub fn metrics(
+    path: &Path,
+    period: &str,
+    date: chrono::NaiveDate,
+    filter: &HistoryFilter,
+) -> Result<Value, Error> {
+    let PeriodBounds {
+        start,
+        end,
+        from,
+        to,
+    } = period_bounds(period, date)?;
     if !storage::database_path(path).exists() {
         return Ok(
             json!({"period":period,"start_date":start.to_string(),"end_date_exclusive":end.to_string(),"completed_focus":0,"completed_breaks":0,"focus_seconds":0,"outcomes":{"completed":0,"canceled":0,"skipped":0},"by_task":[],"by_project":[],"by_tag":[]}),
@@ -794,4 +868,129 @@ pub fn metrics(
     Ok(
         json!({"period":period,"start_date":start.to_string(),"end_date_exclusive":end.to_string(),"completed_focus":focus,"completed_breaks":completed-focus,"focus_seconds":millis/1000,"outcomes":{"completed":completed,"canceled":canceled,"skipped":skipped},"by_task":breakdown(breakdown_by_task),"by_project":breakdown(breakdown_by_project),"by_tag":breakdown(breakdown_by_tag)}),
     )
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+pub struct EstimateTotals {
+    pub tasks: usize,
+    pub estimated: i64,
+    pub actual: i64,
+}
+
+impl EstimateTotals {
+    pub fn delta(self) -> i64 {
+        self.actual - self.estimated
+    }
+
+    pub fn percent(self) -> f64 {
+        self.delta() as f64 * 100.0 / self.estimated.max(1) as f64
+    }
+
+    fn add(&mut self, task: &TaskEstimate) {
+        self.tasks += 1;
+        self.estimated += task.estimated;
+        self.actual += task.actual;
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct TaskEstimate {
+    pub id: i64,
+    pub title: String,
+    pub estimated: i64,
+    pub actual: i64,
+}
+
+impl TaskEstimate {
+    pub fn delta(&self) -> i64 {
+        self.actual - self.estimated
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct EstimateGroup {
+    pub name: Option<String>,
+    #[serde(flatten)]
+    pub totals: EstimateTotals,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct EstimateReport {
+    pub total: EstimateTotals,
+    pub by_project: Vec<EstimateGroup>,
+    pub by_tag: Vec<EstimateGroup>,
+    pub by_task: Vec<TaskEstimate>,
+}
+
+/// Compare current estimates with all completed focus for tasks completed in the period.
+/// Legacy tasks with no recorded completion date cannot be assigned to a period.
+pub fn estimate_metrics(
+    path: &Path,
+    period: &str,
+    date: chrono::NaiveDate,
+    task_id: Option<i64>,
+    project_id: Option<i64>,
+) -> Result<EstimateReport, Error> {
+    let PeriodBounds { from, to, .. } = period_bounds(period, date)?;
+    let mut report = EstimateReport::default();
+    if !storage::database_path(path).exists() {
+        return Ok(report);
+    }
+    let mut db = storage::open_read_only(path)?;
+    let tx = db.transaction()?;
+    let version: i64 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
+    if version < 5 {
+        return Ok(report);
+    }
+    let mut query = tx.prepare(
+        "SELECT t.id,t.title,t.estimate,p.name,(
+             SELECT count(*) FROM sessions
+             WHERE snapshot_task_id=t.id AND phase='focus' AND outcome='completed'
+         ) FROM tasks t LEFT JOIN projects p ON p.id=t.project_id
+         WHERE t.status='completed' AND t.estimate IS NOT NULL
+           AND t.completed_at_ms>=?1 AND t.completed_at_ms<?2
+           AND (?3 IS NULL OR t.id=?3) AND (?4 IS NULL OR t.project_id=?4)",
+    )?;
+    let rows = query.query_map(params![from, to, task_id, project_id], |r| {
+        Ok((
+            TaskEstimate {
+                id: r.get(0)?,
+                title: r.get(1)?,
+                estimated: r.get(2)?,
+                actual: r.get(4)?,
+            },
+            r.get::<_, Option<String>>(3)?,
+        ))
+    })?;
+    let mut tags =
+        tx.prepare("SELECT tags.name FROM task_tags JOIN tags ON tag_id=tags.id WHERE task_id=?1")?;
+    let mut by_project = BTreeMap::<Option<String>, EstimateTotals>::new();
+    let mut by_tag = BTreeMap::<Option<String>, EstimateTotals>::new();
+    for row in rows {
+        let (task, project) = row?;
+        report.total.add(&task);
+        by_project.entry(project).or_default().add(&task);
+        let mut assigned = tags.query([task.id])?;
+        if let Some(tag) = assigned.next()? {
+            by_tag.entry(tag.get(0)?).or_default().add(&task);
+            while let Some(tag) = assigned.next()? {
+                by_tag.entry(tag.get(0)?).or_default().add(&task);
+            }
+        } else {
+            by_tag.entry(None).or_default().add(&task);
+        }
+        report.by_task.push(task);
+    }
+    report
+        .by_task
+        .sort_by_key(|t| (std::cmp::Reverse(t.delta().abs()), t.id));
+    let groups = |values: BTreeMap<_, _>| {
+        values
+            .into_iter()
+            .map(|(name, totals)| EstimateGroup { name, totals })
+            .collect()
+    };
+    report.by_project = groups(by_project);
+    report.by_tag = groups(by_tag);
+    Ok(report)
 }

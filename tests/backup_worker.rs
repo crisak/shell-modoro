@@ -159,7 +159,7 @@ fn version_three_read_only_metrics_and_export_do_not_migrate() {
     backup::import(&root.path().join("imported"), &root.path().join("v3.json")).unwrap();
     assert_eq!(storage::schema_version(&profile).unwrap(), 3);
     storage::open_writable(&profile).unwrap();
-    assert_eq!(storage::schema_version(&profile).unwrap(), 4);
+    assert_eq!(storage::schema_version(&profile).unwrap(), 5);
 }
 
 #[test]
@@ -259,4 +259,27 @@ fn import_reserves_paused_snapshots_and_keeps_higher_destination_sequences() {
             .unwrap();
         assert!(id > floor, "{table} reused id {id}");
     }
+}
+
+#[test]
+fn backup_preserves_estimate_and_completion_timestamp() {
+    let root = tempfile::tempdir().unwrap();
+    let source = root.path().join("source");
+    let dest = root.path().join("dest");
+    let file = root.path().join("backup.json");
+    let task = catalog::add_task(
+        &source,
+        catalog::TaskInput {
+            title: "Task".into(),
+            estimate: Some(17),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let task = catalog::set_task_status(&source, task.id, "completed").unwrap();
+    backup::export(&source, &file, false).unwrap();
+    backup::import(&dest, &file).unwrap();
+    let restored = catalog::show_task(&dest, task.id).unwrap();
+    assert_eq!(restored.estimate, Some(17));
+    assert_eq!(restored.completed_at_ms, task.completed_at_ms);
 }

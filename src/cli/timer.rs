@@ -13,6 +13,12 @@ pub struct TimerArgs {
 }
 #[derive(Debug, Subcommand)]
 pub enum TimerCommand {
+    Assign {
+        #[arg(long, required_unless_present = "clear", conflicts_with = "clear")]
+        task_id: Option<i64>,
+        #[arg(long)]
+        clear: bool,
+    },
     Start {
         #[arg(long)]
         task_id: Option<i64>,
@@ -65,7 +71,7 @@ impl From<FilterArgs> for HistoryFilter {
 pub struct PeriodArgs {
     #[arg(long)]
     pub date: Option<String>,
-    #[arg(long, value_parser = ["project", "tag"])]
+    #[arg(long, value_parser = ["project", "tag", "estimate"])]
     pub by: Option<String>,
     #[command(flatten)]
     pub filter: FilterArgs,
@@ -122,6 +128,7 @@ fn output(data: serde_json::Value) -> Output {
 pub fn timer(path: &Path, args: TimerArgs) -> CliResult {
     let now = Clock::system().map_err(err)?;
     let result = match args.command {
+        TimerCommand::Assign { task_id, clear: _ } => session::assign_task(path, task_id, &now),
         TimerCommand::Status => session::status(path, &now),
         TimerCommand::Start { task_id } => session::command(path, "start", task_id, &now),
         TimerCommand::Pause => session::command(path, "pause", None, &now),
@@ -134,6 +141,8 @@ pub fn timer(path: &Path, args: TimerArgs) -> CliResult {
             let mut rendered = data.clone();
             if let Some(fields) = rendered.as_object_mut() {
                 fields.remove("task_name");
+                fields.remove("task_estimate");
+                fields.remove("task_completed_focus");
             }
             let mut result = output(rendered);
             result.data = data;
@@ -188,6 +197,54 @@ pub fn stats(path: &Path, args: StatsArgs) -> CliResult {
             .map_err(|e| CliError::new("invalid_date", e.to_string()))?,
         None => chrono::Local::now().date_naive(),
     };
+    if a.by.as_deref() == Some("estimate") {
+        if a.filter.phase.is_some() || a.filter.outcome.is_some() {
+            return Err(CliError::new(
+                "invalid_value",
+                "Estimate reports accept only task and project filters.",
+            ));
+        }
+        let report =
+            session::estimate_metrics(path, period, date, a.filter.task_id, a.filter.project_id)
+                .map_err(err)?;
+        let mut text = format!(
+            "{} tasks · {} estimated · {} completed · {:+} ({:+.1}%)",
+            report.total.tasks,
+            report.total.estimated,
+            report.total.actual,
+            report.total.delta(),
+            report.total.percent(),
+        );
+        for (label, groups) in [("Project", &report.by_project), ("Tag", &report.by_tag)] {
+            for group in groups {
+                use std::fmt::Write;
+                let name = group.name.as_deref().unwrap_or("Unassigned").escape_debug();
+                let _ = write!(
+                    text,
+                    "\n{label}: {name}  {}/{}  {:+}",
+                    group.totals.actual,
+                    group.totals.estimated,
+                    group.totals.delta()
+                );
+            }
+        }
+        for task in &report.by_task {
+            use std::fmt::Write;
+            let _ = write!(
+                text,
+                "\nTask #{}: {}  {}/{}  {:+}",
+                task.id,
+                task.title.escape_debug(),
+                task.actual,
+                task.estimated,
+                task.delta()
+            );
+        }
+        return Ok(Output {
+            data: json!(report),
+            text,
+        });
+    }
     let data = session::metrics(path, period, date, &a.filter.into()).map_err(err)?;
     let mut rendered = data.clone();
     if let Some(by) = a.by {

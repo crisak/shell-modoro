@@ -36,6 +36,8 @@ pub struct TimerView {
     /// Title of the task saved with the interval; shown even when a list
     /// filter hides the task.
     pub task_name: Option<String>,
+    pub task_estimate: Option<u32>,
+    pub task_completed_focus: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -56,6 +58,9 @@ pub enum Action {
     /// Start a focus interval for this pending task.
     Start {
         task_id: i64,
+    },
+    Assign {
+        task_id: Option<i64>,
     },
     /// Start the proposed phase after an interval ended.
     Next,
@@ -94,6 +99,7 @@ pub struct Stats {
     pub focus_time: Duration,
     pub by_project: Vec<FocusGroup>,
     pub by_tag: Vec<FocusGroup>,
+    pub estimates: crate::session::EstimateReport,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

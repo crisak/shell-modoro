@@ -131,7 +131,7 @@ fn empty_reads_validation_and_active_timer() {
         (None, "focus", "completed"),
     ] {
         db.execute(
-            "INSERT INTO sessions(task_id,phase,outcome,duration_ms,elapsed_ms,started_at_ms,ended_at_ms) VALUES(?1,?2,?3,60000,60000,0,60000)",
+            "INSERT INTO sessions(task_id,snapshot_task_id,phase,outcome,duration_ms,elapsed_ms,started_at_ms,ended_at_ms) VALUES(?1,?1,?2,?3,60000,60000,0,60000)",
             rusqlite::params![id, phase, outcome],
         ).unwrap();
     }
@@ -246,4 +246,104 @@ fn validation_and_optimistic_update() {
     )
     .unwrap();
     assert_eq!(updated.title, "saved");
+}
+
+#[test]
+fn estimates_inline_names_and_completion_are_atomic() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    let task = catalog::add_task(
+        path,
+        TaskInput {
+            title: "A".into(),
+            new_project: Some("Work".into()),
+            new_tags: vec!["one".into()],
+            estimate: Some(3),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let changed = catalog::update_task(
+        path,
+        task.id,
+        TaskUpdate {
+            new_project: Some("Other".into()),
+            new_tags: vec!["one".into(), "two".into()],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(changed.tags.len(), 2);
+    assert_ne!(changed.project_id, task.project_id);
+    assert!(
+        catalog::update_task(
+            path,
+            task.id,
+            TaskUpdate {
+                new_project: Some("Rolled back".into()),
+                new_tags: vec!["Rolled back".into()],
+                estimate: Some(Some(0)),
+                ..Default::default()
+            }
+        )
+        .is_err()
+    );
+    assert!(
+        !catalog::list_named(path, Kind::Project)
+            .unwrap()
+            .iter()
+            .any(|p| p.name == "Rolled back")
+    );
+    assert!(
+        !catalog::list_named(path, Kind::Tag)
+            .unwrap()
+            .iter()
+            .any(|p| p.name == "Rolled back")
+    );
+    assert!(
+        catalog::update_task_if_unchanged(
+            path,
+            &task,
+            TaskUpdate {
+                new_tags: vec!["stale".into()],
+                ..Default::default()
+            }
+        )
+        .is_err()
+    );
+    assert!(
+        !catalog::list_named(path, Kind::Tag)
+            .unwrap()
+            .iter()
+            .any(|p| p.name == "stale")
+    );
+    let completed = catalog::set_task_status(path, task.id, "completed").unwrap();
+    assert!(completed.completed_at_ms.is_some());
+    assert_eq!(
+        catalog::set_task_status(path, task.id, "completed")
+            .unwrap()
+            .completed_at_ms,
+        completed.completed_at_ms
+    );
+    assert_eq!(
+        catalog::set_task_status(path, task.id, "pending")
+            .unwrap()
+            .completed_at_ms,
+        None
+    );
+}
+
+#[test]
+fn due_resolution_is_strict_and_calendar_aware() {
+    let today = chrono::NaiveDate::from_ymd_opt(2024, 1, 31).unwrap();
+    assert_eq!(
+        catalog::resolve_due("+1m", today).unwrap().as_deref(),
+        Some("2024-02-29")
+    );
+    assert_eq!(
+        catalog::resolve_due("+1w", today).unwrap().as_deref(),
+        Some("2024-02-07")
+    );
+    assert_eq!(catalog::resolve_due("none", today).unwrap(), None);
+    assert!(catalog::resolve_due("2024-2-1", today).is_err());
 }

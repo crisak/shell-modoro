@@ -30,7 +30,7 @@ const TABLES: &[Table] = &[
     },
     Table {
         name: "tasks",
-        columns: "id,title,description,project_id,due_date,status,priority",
+        columns: "id,title,description,project_id,due_date,status,priority,estimate,completed_at_ms",
         order: "id",
     },
     Table {
@@ -213,7 +213,9 @@ fn snapshot(db: &Connection) -> Result<Value> {
         if version < 4 && matches!(table.name, "session_tags" | "timer_tags") {
             continue;
         }
-        let columns = if version < 4 {
+        let columns = if version < 5 && table.name == "tasks" {
+            table.columns.trim_end_matches(",estimate,completed_at_ms")
+        } else if version < 4 {
             table
                 .columns
                 .trim_end_matches(",snapshot_task_id,snapshot_project_id")
@@ -410,6 +412,8 @@ fn validate_row(table: &Table, data: &Value) -> Result<Vec<SqlValue>> {
                             | "project_id"
                             | "snapshot_task_id"
                             | "snapshot_project_id"
+                            | "estimate"
+                            | "completed_at_ms"
                             | "due_date"
                             | "task_name"
                             | "project_name"

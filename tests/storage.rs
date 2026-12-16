@@ -171,3 +171,40 @@ fn private_new_paths_and_existing_modes_are_preserved() {
         0o640
     );
 }
+
+#[test]
+fn migration_five_preserves_legacy_completion_without_inventing_time() {
+    let temp = tempdir().unwrap();
+    let db = Connection::open(storage::database_path(temp.path())).unwrap();
+    db.execute_batch("CREATE TABLE projects(id INTEGER PRIMARY KEY AUTOINCREMENT CHECK(id > 0), name TEXT NOT NULL UNIQUE COLLATE BINARY);").unwrap();
+    for sql in [
+        include_str!("../src/migrations/002-catalog.sql"),
+        include_str!("../src/migrations/003-timer.sql"),
+        include_str!("../src/migrations/004-breakdowns.sql"),
+    ] {
+        db.execute_batch(sql).unwrap();
+    }
+    db.execute_batch(
+        "INSERT INTO tasks(title,status) VALUES('legacy','completed'); PRAGMA user_version=4;",
+    )
+    .unwrap();
+    drop(db);
+    let before = shell_modoro::catalog::show_task(temp.path(), 1).unwrap();
+    assert_eq!(before.completed_at_ms, None);
+    let db = storage::open_writable(temp.path()).unwrap();
+    assert_eq!(
+        db.query_row("SELECT completed_at_ms FROM tasks WHERE id=1", [], |r| {
+            r.get::<_, Option<i64>>(0)
+        })
+        .unwrap(),
+        None
+    );
+    assert!(
+        db.execute("UPDATE tasks SET estimate=0 WHERE id=1", [])
+            .is_err()
+    );
+    assert!(
+        db.execute("UPDATE tasks SET estimate=10000 WHERE id=1", [])
+            .is_err()
+    );
+}

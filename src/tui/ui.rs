@@ -17,7 +17,8 @@ pub const MIN_WIDTH: u16 = 40;
 pub const MIN_HEIGHT: u16 = 10;
 const WIDE_WIDTH: u16 = 96;
 const SIDEBAR: u16 = 36;
-const LABEL: u16 = 19;
+const LABEL: u16 = 21;
+const NEW_OFFER: &str = "n: new";
 
 fn mmss(d: Duration) -> String {
     let s = d.as_secs();
@@ -88,8 +89,8 @@ pub fn draw(app: &mut App, frame: &mut Frame) {
         let mut hits = Hits::default();
         draw_form(&form, frame, area, accent, error, &mut hits);
         app.hits.fields = hits.fields;
-    } else if matches!(app.modal, Some(Modal::Help)) {
-        draw_help(app, frame, area);
+    } else if let Some(Modal::Help { scroll }) = &mut app.modal {
+        draw_help(app.tab, &app.palette, scroll, frame, area);
     } else if let Some(Modal::PreferenceHelp { label, description }) = &app.modal {
         let popup = centered(area, 68, 8);
         frame.render_widget(Clear, popup);
@@ -260,10 +261,16 @@ fn timer_lines(app: &App) -> Vec<Line<'static>> {
             lines
         }
     };
-    if matches!(t.state, RunState::Running | RunState::Paused)
-        && let Some(title) = task_title(app, t)
-    {
-        lines.push(Line::from(title));
+    if matches!(t.state, RunState::Running | RunState::Paused) && t.phase == Some(Phase::Focus) {
+        let title = task_title(app, t).unwrap_or_else(|| "No task · s to assign".into());
+        let progress = t.task_estimate.map_or_else(String::new, |estimate| {
+            format!(
+                " · {}/{} focus",
+                t.task_completed_focus.unwrap_or(0),
+                estimate
+            )
+        });
+        lines.push(Line::from(format!("{title}{progress}")));
     }
     lines
 }
@@ -368,7 +375,13 @@ fn draw_strip(app: &App, frame: &mut Frame, area: Rect) {
                 } else {
                     ""
                 },
-                task_title(app, &s.timer).unwrap_or_default(),
+                task_title(app, &s.timer).unwrap_or_else(|| {
+                    if p == Phase::Focus {
+                        "No task (s assigns)".into()
+                    } else {
+                        String::new()
+                    }
+                }),
             ),
             (RunState::Waiting, Some(Phase::Focus)) => "Next: Focus (s task, n none)".into(),
             (RunState::Waiting, Some(p)) => format!("Next: {} (n)", phase_name(p)),
@@ -453,8 +466,19 @@ fn draw_list(
         );
     let index = Tab::ALL.iter().position(|t| *t == tab).unwrap_or(0);
     let mut state = std::mem::take(&mut app.lists[index]);
+    if tab == Tab::Tasks {
+        *state.selected_mut() = state.selected().and_then(|index| {
+            app.hits
+                .task_rows
+                .iter()
+                .position(|row| *row == Some(index))
+        });
+    }
     frame.render_stateful_widget(list, area, &mut state);
     app.hits.list = Some((inner, state.offset()));
+    if tab == Tab::Tasks {
+        *state.selected_mut() = state.selected().and_then(|row| app.hits.task_rows[row]);
+    }
     app.lists[index] = state;
 }
 
@@ -470,49 +494,73 @@ fn draw_content(app: &mut App, frame: &mut Frame, area: Rect) {
             };
             let running = active(app).and_then(|t| t.task_id.map(|id| (id, t.state)));
             let p = &app.palette;
-            let items = app
-                .tasks
-                .iter()
-                .map(|t| {
-                    let project = t
-                        .project_id
-                        .and_then(|id| app.projects.iter().find(|p| p.id == id))
-                        .map_or(String::new(), |p| format!(" @{}", p.name));
-                    let tags: String = t.tags.iter().map(|g| format!(" #{}", g.name)).collect();
-                    let due = t
-                        .due_date
-                        .as_deref()
-                        .map_or(String::new(), |d| format!(" due {d}"));
-                    let mark = if t.status == "completed" {
-                        "[x]"
+            let mut items = Vec::new();
+            let mut last_status = None;
+            for (index, t) in app.tasks.iter().enumerate() {
+                let completed = t.status == "completed";
+                if last_status != Some(completed) {
+                    items.push(
+                        ListItem::new(if completed { "Completed" } else { "Pending" })
+                            .style(Style::new().fg(p.muted).add_modifier(Modifier::BOLD)),
+                    );
+                    app.hits.task_rows.push(None);
+                    last_status = Some(completed);
+                }
+                app.hits.task_rows.push(Some(index));
+                let project = t
+                    .project_id
+                    .and_then(|id| app.projects.iter().find(|p| p.id == id))
+                    .map_or(String::new(), |p| format!(" @{}", p.name));
+                let tags: String = t.tags.iter().map(|g| format!(" #{}", g.name)).collect();
+                let due = t
+                    .due_date
+                    .as_deref()
+                    .map_or(String::new(), |d| format!(" due {d}"));
+                let mark = if t.status == "completed" {
+                    "[x]"
+                } else {
+                    "[ ]"
+                };
+                let (icon, word, color) = match t.priority.as_str() {
+                    "high" => ("▲", "high", p.alert),
+                    "low" => ("▽", "low ", p.muted),
+                    _ => ("●", "norm", p.text),
+                };
+                let run = match running {
+                    Some((id, state)) if id == t.id => run_marker(state),
+                    _ => " ",
+                };
+                let estimate = t.estimate.map_or_else(String::new, |estimate| {
+                    let actual = t.completed_focus_count;
+                    if completed {
+                        format!("[{actual}/{estimate}, {:+}] ", actual - i64::from(estimate))
                     } else {
-                        "[ ]"
-                    };
-                    let (icon, word, color) = match t.priority.as_str() {
-                        "high" => ("▲", "high", p.alert),
-                        "low" => ("▽", "low ", p.muted),
-                        _ => ("●", "norm", p.text),
-                    };
-                    let run = match running {
-                        Some((id, state)) if id == t.id => run_marker(state),
-                        _ => " ",
-                    };
-                    let line = Line::from(vec![
-                        Span::raw(format!("{run} {mark} ")),
-                        Span::styled(format!("{icon}{word}"), Style::new().fg(color)),
-                        Span::raw(format!(" #{} {}{project}{tags}{due}", t.id, t.title)),
-                    ]);
-                    if running.is_some_and(|(id, _)| id == t.id) {
-                        ListItem::new(line).style(
-                            Style::new()
-                                .fg(p.accent)
-                                .add_modifier(Modifier::BOLD | Modifier::UNDERLINED),
-                        )
-                    } else {
-                        ListItem::new(line)
+                        format!("[{actual}/{estimate}] ")
                     }
-                })
-                .collect();
+                });
+                let line = Line::from(vec![
+                    Span::raw(format!("{run} {mark} ")),
+                    Span::styled(
+                        format!("{icon}{word}"),
+                        Style::new().fg(if completed { p.muted } else { color }),
+                    ),
+                    Span::raw(format!(
+                        " #{} {estimate}{}{project}{tags}{due}",
+                        t.id, t.title
+                    )),
+                ]);
+                items.push(if running.is_some_and(|(id, _)| id == t.id) {
+                    ListItem::new(line).style(
+                        Style::new()
+                            .fg(p.accent)
+                            .add_modifier(Modifier::BOLD | Modifier::UNDERLINED),
+                    )
+                } else if completed {
+                    ListItem::new(line).style(Style::new().fg(p.muted))
+                } else {
+                    ListItem::new(line)
+                });
+            }
             let title = format!("Tasks ({}){}", app.tasks.len(), filter_summary(app));
             draw_list(
                 app,
@@ -602,6 +650,49 @@ fn draw_stats(app: &mut App, frame: &mut Frame, area: Rect) {
         );
         return;
     }
+    if app.stats_view == StatsView::Estimates {
+        let Ok(stats) = stats else { return };
+        let report = &stats.estimates;
+        let mut items = Vec::new();
+        if report.total.tasks > 0 {
+            let label = |total: crate::session::EstimateTotals| {
+                format!(
+                    "{}/{}  {:+} ({:+.1}%)",
+                    total.actual,
+                    total.estimated,
+                    total.delta(),
+                    total.percent()
+                )
+            };
+            items.push(ListItem::new(format!("Overall  {}", label(report.total))));
+            for (kind, groups) in [("Project", &report.by_project), ("Tag", &report.by_tag)] {
+                items.extend(groups.iter().map(|group| {
+                    let name = group.name.as_deref().unwrap_or("Unassigned").escape_debug();
+                    ListItem::new(format!("{kind}: {name}  {}", label(group.totals)))
+                }));
+            }
+            items.extend(report.by_task.iter().map(|task| {
+                ListItem::new(format!(
+                    "Task #{}: {}  {}/{}  {:+}",
+                    task.id,
+                    task.title.escape_debug(),
+                    task.actual,
+                    task.estimated,
+                    task.delta()
+                ))
+            }));
+        }
+        draw_list(
+            app,
+            frame,
+            content,
+            Tab::Stats,
+            "Estimates · actual / planned".into(),
+            items,
+            "No completed tasks with estimates.",
+        );
+        return;
+    }
     let (area, title, unassigned) = if app.stats_view == StatsView::Tags {
         let [hint, list] =
             Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).areas(content);
@@ -647,10 +738,10 @@ fn draw_stats(app: &mut App, frame: &mut Frame, area: Rect) {
     );
 }
 
-fn draw_stats_options<T: Copy + PartialEq>(
+fn draw_stats_options<T: Copy + PartialEq, const N: usize>(
     frame: &mut Frame,
     area: Rect,
-    options: [T; 3],
+    options: [T; N],
     current: T,
     label: impl Fn(T) -> &'static str,
     selected: Style,
@@ -779,14 +870,14 @@ fn draw_footer(app: &App, frame: &mut Frame, area: Rect) {
     let wide = area.width >= 90;
     let hints = match (app.tab, wide) {
         (Tab::Tasks, true) => {
-            "a add  e edit  space done  d del  / find  f P T filter  s start  p pause  r resume  n next  S skip  c cancel  ? help  q quit"
+            "? help  a add  e edit  Space done/reopen  / find  f status  P project  T tag  s start/assign"
         }
-        (Tab::Tasks, false) => "a add  e edit  s start  p pause  ? help  q quit",
+        (Tab::Tasks, false) => "? help  a add  e edit  s start/assign",
         (Tab::Projects | Tab::Tags, _) => "a add  e rename  d delete  Esc back  ? help  q quit",
-        (Tab::Stats, true) => "d day  w week  m month  b breakdown  ↑/↓ scroll  Esc back  ? help",
-        (Tab::Stats, false) => "d/w/m period  b breakdown  ↑/↓ scroll",
-        (Tab::Settings, _) if app.prefs_dirty() => "i details  ←/→ change  w save  Esc discard",
-        (Tab::Settings, _) => "i details  ←/→ change  w save  Esc back",
+        (Tab::Stats, true) => "? help  d day  w week  m month  b view  ↑/↓ scroll  Esc back",
+        (Tab::Stats, false) => "? help  d/w/m period  b view  ↑/↓ scroll",
+        (Tab::Settings, _) if app.prefs_dirty() => "? help  i details  w save  Esc discard",
+        (Tab::Settings, _) => "? help  i details  ←/→ change  w save",
     };
     frame.render_widget(
         Paragraph::new(vec![
@@ -797,6 +888,25 @@ fn draw_footer(app: &App, frame: &mut Frame, area: Rect) {
     );
 }
 
+/// The visible slice of `value` that keeps `cursor` in view, and the
+/// cursor's column within it.
+fn text_window(value: &str, cursor: usize, avail: usize) -> (String, usize) {
+    let start = (cursor + 1).saturating_sub(avail.max(1));
+    (
+        value.chars().skip(start).take(avail).collect(),
+        cursor - start,
+    )
+}
+
+fn clip(text: String, width: usize) -> String {
+    if text.chars().count() <= width {
+        return text;
+    }
+    let mut clipped: String = text.chars().take(width.saturating_sub(1)).collect();
+    clipped.push('…');
+    clipped
+}
+
 fn draw_form(
     form: &Form,
     frame: &mut Frame,
@@ -805,15 +915,19 @@ fn draw_form(
     error: ratatui::style::Color,
     hits: &mut Hits,
 ) {
-    let height = form.fields.len() as u16 + 4 + u16::from(form.error.is_some());
+    let footer = 1 + u16::from(form.error.is_some()) + u16::from(form.name_prompt.is_some());
+    let height = form.fields.len() as u16 + footer + 3;
     let popup = centered(area, 66, height);
     frame.render_widget(Clear, popup);
     let block = Block::bordered().title(form.title.clone());
     let inner = block.inner(popup);
     frame.render_widget(block, popup);
     let avail = inner.width.saturating_sub(LABEL + 1) as usize;
-    for (i, field) in form.fields.iter().enumerate() {
-        let row = Rect::new(inner.x, inner.y + i as u16, inner.width, 1);
+    // On short terminals the rows scroll to keep the focused field visible.
+    let visible = (inner.height.saturating_sub(footer) as usize).clamp(1, form.fields.len());
+    let first = form.focus.saturating_sub(visible - 1);
+    for (i, field) in form.fields.iter().enumerate().skip(first).take(visible) {
+        let row = Rect::new(inner.x, inner.y + (i - first) as u16, inner.width, 1);
         if row.bottom() > inner.bottom() {
             break;
         }
@@ -828,20 +942,61 @@ fn draw_form(
             format!("{:<width$}", field.label(), width = LABEL as usize),
             label_style,
         )];
+        // Rows that can add a project or tag offer it, if there is room.
+        let offer = form.name_kind_at(i).is_some() && (inner.width >= 56 || focused);
+        let avail = if offer {
+            avail.saturating_sub(NEW_OFFER.len() + 1)
+        } else {
+            avail
+        };
         match field {
             Field::Text { value, cursor, .. } => {
-                let start = (*cursor + 1).saturating_sub(avail.max(1));
-                let shown: String = value.chars().skip(start).take(avail).collect();
+                let (shown, column) = text_window(value, *cursor, avail);
                 spans.push(Span::raw(shown));
                 if focused {
-                    let x = inner.x + LABEL + (*cursor - start) as u16;
+                    let x = inner.x + LABEL + column as u16;
                     frame.set_cursor_position(Position::new(x.min(inner.right() - 1), row.y));
                 }
             }
             Field::Choice {
                 options, selected, ..
             } => {
-                spans.push(Span::raw(format!("< {} >", options[*selected])));
+                spans.push(Span::raw(clip(
+                    format!("< {} >", options[*selected]),
+                    avail,
+                )));
+            }
+            Field::Due { .. } => {
+                if let Some((name, detail)) = field.due_parts() {
+                    if name == "Custom" {
+                        // Drop the "Custom: " prefix when the row is too narrow
+                        // to show a whole date after it.
+                        let prefix = if avail >= 18 { "Custom: " } else { "" };
+                        let (shown, column) =
+                            text_window(&detail, detail.chars().count(), avail - prefix.len());
+                        spans.push(Span::raw(format!("{prefix}{shown}")));
+                        if focused {
+                            let x = inner.x + LABEL + (prefix.len() + column) as u16;
+                            frame.set_cursor_position(Position::new(
+                                x.min(inner.right() - 1),
+                                row.y,
+                            ));
+                        }
+                    } else {
+                        let full = if detail.is_empty() {
+                            format!("< {name} >")
+                        } else {
+                            format!("< {name}  {detail} >")
+                        };
+                        // Narrow rows keep the exact date over the preset name.
+                        let text = if full.chars().count() > avail && !detail.is_empty() {
+                            format!("< {detail} >")
+                        } else {
+                            full
+                        };
+                        spans.push(Span::raw(clip(text, avail)));
+                    }
+                }
             }
             Field::Multi {
                 options,
@@ -873,9 +1028,29 @@ fn draw_form(
                 }
             }
         }
-        frame.render_widget(Line::from(spans), row);
+        // The content line may run long; the offer is drawn over its tail.
+        let content = Rect::new(
+            row.x,
+            row.y,
+            row.width.saturating_sub(NEW_OFFER.len() as u16 + 1),
+            1,
+        );
+        if offer {
+            frame.render_widget(Line::from(spans), content);
+            frame.render_widget(
+                Line::styled(NEW_OFFER, Style::new().add_modifier(Modifier::DIM)),
+                Rect::new(
+                    row.right() - NEW_OFFER.len() as u16,
+                    row.y,
+                    NEW_OFFER.len() as u16,
+                    1,
+                ),
+            );
+        } else {
+            frame.render_widget(Line::from(spans), row);
+        }
     }
-    let mut y = inner.y + form.fields.len() as u16;
+    let mut y = inner.y + visible as u16;
     if let Some(message) = &form.error {
         let r = Rect::new(inner.x, y, inner.width, 1);
         frame.render_widget(
@@ -884,8 +1059,39 @@ fn draw_form(
         );
         y += 1;
     }
+    if let Some(prompt) = &form.name_prompt {
+        let Field::Text {
+            label,
+            value,
+            cursor,
+        } = &prompt.input
+        else {
+            return;
+        };
+        let row = Rect::new(inner.x, y, inner.width, 1);
+        let label = format!("{label}: ");
+        let room = (inner.width as usize).saturating_sub(label.chars().count());
+        let (shown, column) = text_window(value, *cursor, room);
+        frame.render_widget(
+            Line::from(vec![
+                Span::styled(
+                    label.clone(),
+                    Style::new().fg(accent).add_modifier(Modifier::BOLD),
+                ),
+                Span::raw(shown),
+            ]),
+            row,
+        );
+        let x = inner.x + label.chars().count() as u16 + column as u16;
+        frame.set_cursor_position(Position::new(x.min(inner.right() - 1), row.y));
+        y += 1;
+    }
     if y < inner.bottom() {
-        let hint = "Tab next  Ctrl+S save  Esc cancel";
+        let hint = if form.name_prompt.is_some() {
+            "Enter add  Esc cancel"
+        } else {
+            "Tab next  Ctrl+S save  Esc cancel"
+        };
         frame.render_widget(
             Line::styled(hint, Style::new().add_modifier(Modifier::DIM)),
             Rect::new(inner.x, inner.bottom() - 1, inner.width, 1),
@@ -931,29 +1137,78 @@ fn draw_confirm(
     vec![(yes, true), (no, false)]
 }
 
-fn draw_help(app: &App, frame: &mut Frame, area: Rect) {
-    let lines = [
-        "Move: arrows or j/k, g/G first/last, PageUp/PageDown",
-        "Tabs: Tab/Shift+Tab or 1-5, click a tab",
-        "Esc: close a dialog, clear filters, or go back",
-        "",
-        "Tasks:  a add  e/Enter edit  space/x done  d delete",
-        "        / text filter  f status filter  P project  T tag",
-        "        s start  n next  p pause  r resume  S skip  c cancel",
-        "        E export backup  I import backup",
-        "Projects, Tags: a add  e rename  d delete",
-        "Stats: d day  w week  m month  b breakdown  ↑/↓ scroll",
-        "Settings: i details  left/right change  +/- by 5  p palette file  w save",
-        "Forms: Tab next field  Ctrl+S save  Esc cancel",
-        "Mouse: click selects, double click opens, wheel scrolls",
-        "Ctrl+C or q quits; the timer keeps running.",
+fn draw_help(tab: Tab, palette: &Palette, scroll: &mut u16, frame: &mut Frame, area: Rect) {
+    let commands: &[(&str, &str)] = match tab {
+        Tab::Tasks => &[
+            ("Tasks", ""),
+            ("a", "Add a task"),
+            ("e / Enter", "Edit the selected task"),
+            ("Space / x", "Complete or reopen the task"),
+            ("d", "Delete the selected task"),
+            ("Filters", ""),
+            ("/", "Search by title or description"),
+            ("f", "Show all, pending or completed"),
+            ("P", "Cycle project filters"),
+            ("T", "Cycle tag filters"),
+            ("Esc", "Clear filters"),
+            ("Timer", ""),
+            ("s", "Start focus or attach the selected task"),
+            ("A", "Remove the task from an active focus"),
+            ("n", "Start the next interval"),
+            ("p / r", "Pause or resume"),
+            ("S / c", "Skip or cancel"),
+            ("Data", ""),
+            ("E / I", "Export or import a backup"),
+        ],
+        Tab::Projects | Tab::Tags => &[
+            ("a", "Add a name"),
+            ("e / Enter", "Rename the selected row"),
+            ("d", "Delete the selected row"),
+        ],
+        Tab::Stats => &[
+            ("d / w / m", "Show day, week or month"),
+            ("b", "Cycle totals, projects, tags and estimates"),
+            ("↑ / ↓", "Select and scroll the report"),
+        ],
+        Tab::Settings => &[
+            ("i", "Explain the selected setting"),
+            ("← / →", "Change a value"),
+            ("+ / -", "Change a number by five"),
+            ("p", "Choose a palette file"),
+            ("w", "Save preferences"),
+            ("Esc", "Discard unsaved changes or return"),
+        ],
+    };
+    let common = [
+        ("Navigation", ""),
+        ("↑ / ↓", "Move between rows"),
+        ("Tab / 1–5", "Switch tabs"),
+        ("q", "Quit and leave the timer running"),
     ];
-    let popup = centered(area, 72, lines.len() as u16 + 2);
+    let lines: Vec<_> = commands
+        .iter()
+        .chain(&common)
+        .map(|(key, action)| {
+            if action.is_empty() {
+                Line::styled(
+                    *key,
+                    Style::new().fg(palette.text).add_modifier(Modifier::BOLD),
+                )
+            } else {
+                Line::from(vec![
+                    Span::styled(format!("{key:<12}"), Style::new().fg(palette.accent)),
+                    Span::styled(*action, Style::new().fg(palette.text)),
+                ])
+            }
+        })
+        .collect();
+    let popup = centered(area, 66, lines.len() as u16 + 2);
+    *scroll = (*scroll).min((lines.len() as u16).saturating_sub(popup.height.saturating_sub(2)));
     frame.render_widget(Clear, popup);
     frame.render_widget(
-        Paragraph::new(lines.join("\n"))
-            .style(Style::new().fg(app.palette.text))
-            .block(Block::bordered().title("Help (any key closes)")),
+        Paragraph::new(lines).scroll((*scroll, 0)).block(
+            Block::bordered().title(format!("{} help · ↑/↓ scroll · Esc closes", tab.title())),
+        ),
         popup,
     );
 }

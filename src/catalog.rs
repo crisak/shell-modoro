@@ -58,6 +58,8 @@ pub struct Task {
     pub due_date: Option<String>,
     pub status: String,
     pub priority: String,
+    pub estimate: Option<u32>,
+    pub completed_at_ms: Option<i64>,
     pub completed_focus_count: i64,
 }
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -65,7 +67,10 @@ pub struct TaskInput {
     pub title: String,
     pub description: String,
     pub project_id: Option<i64>,
+    pub new_project: Option<String>,
     pub tag_ids: Vec<i64>,
+    pub new_tags: Vec<String>,
+    pub estimate: Option<u32>,
     pub due_date: Option<String>,
     pub priority: Option<String>,
 }
@@ -75,7 +80,10 @@ pub struct TaskUpdate {
     pub title: Option<String>,
     pub description: Option<String>,
     pub project_id: Option<Option<i64>>,
+    pub new_project: Option<String>,
     pub tag_ids: Option<Vec<i64>>,
+    pub new_tags: Vec<String>,
+    pub estimate: Option<Option<u32>>,
     pub due_date: Option<Option<String>>,
     pub priority: Option<String>,
     pub status: Option<String>,
@@ -143,6 +151,44 @@ fn date(s: &str) -> Result<()> {
         return Err(Error::Invalid("invalid calendar date".into()));
     }
     Ok(())
+}
+pub fn resolve_due(value: &str, today: chrono::NaiveDate) -> Result<Option<String>> {
+    let value = value.trim();
+    let resolved = match value {
+        "" | "none" => return Ok(None),
+        "today" => Some(today),
+        "tomorrow" => today.checked_add_days(chrono::Days::new(1)),
+        "+1w" => today.checked_add_days(chrono::Days::new(7)),
+        "+1m" => today.checked_add_months(chrono::Months::new(1)),
+        _ => {
+            date(value)?;
+            return Ok(Some(value.to_owned()));
+        }
+    };
+    Ok(Some(
+        resolved
+            .ok_or_else(|| Error::Invalid("date out of range".into()))?
+            .format("%Y-%m-%d")
+            .to_string(),
+    ))
+}
+fn validate_estimate(value: Option<u32>) -> Result<()> {
+    if value.is_some_and(|n| !(1..=9999).contains(&n)) {
+        return Err(Error::Invalid("estimate must be between 1 and 9999".into()));
+    }
+    Ok(())
+}
+fn inline_named(db: &Connection, kind: Kind, value: &str) -> Result<i64> {
+    let value = name(value)?;
+    db.execute(
+        &format!("INSERT OR IGNORE INTO {}(name) VALUES (?1)", kind.table()),
+        [&value],
+    )?;
+    Ok(db.query_row(
+        &format!("SELECT id FROM {} WHERE name=?1", kind.table()),
+        [&value],
+        |r| r.get(0),
+    )?)
 }
 fn priority(s: &str) -> Result<()> {
     if !["low", "normal", "high"].contains(&s) {
@@ -233,14 +279,25 @@ pub fn delete_named(path: &Path, kind: Kind, id: i64, yes: bool) -> Result<()> {
     Ok(())
 }
 fn get_task(db: &Connection, id: i64) -> Result<Task> {
-    let mut t=db.query_row("SELECT id,title,description,project_id,due_date,status,priority FROM tasks WHERE id=?1",[id],|r|Ok(Task{id:r.get(0)?,title:r.get(1)?,description:r.get(2)?,project_id:r.get(3)?,due_date:r.get(4)?,status:r.get(5)?,priority:r.get(6)?,tags:vec![],completed_focus_count:0})).optional()?.ok_or(Error::NotFound("task"))?;
+    let version: i64 = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
+    let columns = if version >= 5 {
+        "estimate,completed_at_ms"
+    } else {
+        "NULL,NULL"
+    };
+    let mut t=db.query_row(&format!("SELECT id,title,description,project_id,due_date,status,priority,{columns} FROM tasks WHERE id=?1"),[id],|r|Ok(Task{id:r.get(0)?,title:r.get(1)?,description:r.get(2)?,project_id:r.get(3)?,due_date:r.get(4)?,status:r.get(5)?,priority:r.get(6)?,estimate:r.get(7)?,completed_at_ms:r.get(8)?,tags:vec![],completed_focus_count:0})).optional()?.ok_or(Error::NotFound("task"))?;
     let has_sessions: bool = db.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='sessions')",
         [],
         |r| r.get(0),
     )?;
     if has_sessions {
-        t.completed_focus_count = db.query_row("SELECT COUNT(*) FROM sessions WHERE task_id=?1 AND phase='focus' AND outcome='completed'", [id], |r| r.get(0))?;
+        let column = if version >= 4 {
+            "snapshot_task_id"
+        } else {
+            "task_id"
+        };
+        t.completed_focus_count = db.query_row(&format!("SELECT COUNT(*) FROM sessions WHERE {column}=?1 AND phase='focus' AND outcome='completed'"), [id], |r| r.get(0))?;
     }
     let mut q=db.prepare("SELECT tags.id,tags.name FROM tags JOIN task_tags ON tags.id=task_tags.tag_id WHERE task_tags.task_id=?1 ORDER BY tags.name COLLATE BINARY,tags.id")?;
     t.tags = q
@@ -312,21 +369,36 @@ pub fn add_task(path: &Path, input: TaskInput) -> Result<Task> {
     if let Some(d) = &input.due_date {
         date(d)?
     }
+    validate_estimate(input.estimate)?;
+    if input.project_id.is_some() && input.new_project.is_some() {
+        return Err(Error::Invalid(
+            "project and new project are ambiguous".into(),
+        ));
+    }
     let mut db = storage::open_writable(path)?;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    validate_refs(&tx, input.project_id, &input.tag_ids)?;
+    let project = match &input.new_project {
+        Some(n) => Some(inline_named(&tx, Kind::Project, n)?),
+        None => input.project_id,
+    };
+    let mut tags = input.tag_ids.clone();
+    for n in &input.new_tags {
+        tags.push(inline_named(&tx, Kind::Tag, n)?);
+    }
+    validate_refs(&tx, project, &tags)?;
     tx.execute(
-        "INSERT INTO tasks(title,description,project_id,due_date,priority) VALUES (?1,?2,?3,?4,?5)",
+        "INSERT INTO tasks(title,description,project_id,due_date,priority,estimate) VALUES (?1,?2,?3,?4,?5,?6)",
         params![
             title,
             input.description,
-            input.project_id,
+            project,
             input.due_date,
-            p
+            p,
+            input.estimate
         ],
     )?;
     let id = tx.last_insert_rowid();
-    set_tags(&tx, id, &input.tag_ids)?;
+    set_tags(&tx, id, &tags)?;
     let task = get_task(&tx, id)?;
     tx.commit()?;
     Ok(task)
@@ -361,34 +433,56 @@ fn update_task_inner(
         None => old.title,
     };
     let description = update.description.unwrap_or(old.description);
-    let project = update.project_id.unwrap_or(old.project_id);
-    let tags = update
+    if update.project_id.is_some() && update.new_project.is_some() {
+        return Err(Error::Invalid(
+            "project and new project are ambiguous".into(),
+        ));
+    }
+    let project = match &update.new_project {
+        Some(n) => Some(inline_named(&tx, Kind::Project, n)?),
+        None => update.project_id.unwrap_or(old.project_id),
+    };
+    let mut tags = update
         .tag_ids
         .unwrap_or_else(|| old.tags.iter().map(|t| t.id).collect());
+    for n in &update.new_tags {
+        tags.push(inline_named(&tx, Kind::Tag, n)?);
+    }
+    let estimate = update.estimate.unwrap_or(old.estimate);
+    validate_estimate(estimate)?;
     let due = update.due_date.unwrap_or(old.due_date);
     let p = update.priority.unwrap_or(old.priority);
-    let task_status = update.status.unwrap_or(old.status);
+    let task_status = update.status.unwrap_or(old.status.clone());
+    let completed_at = if task_status != old.status {
+        if task_status == "completed" {
+            Some(chrono::Utc::now().timestamp_millis())
+        } else {
+            None
+        }
+    } else {
+        old.completed_at_ms
+    };
     priority(&p)?;
     status(&task_status)?;
     if let Some(d) = &due {
         date(d)?
     }
     validate_refs(&tx, project, &tags)?;
-    tx.execute("UPDATE tasks SET title=?1,description=?2,project_id=?3,due_date=?4,priority=?5,status=?6 WHERE id=?7",params![title,description,project,due,p,task_status,id])?;
+    tx.execute("UPDATE tasks SET title=?1,description=?2,project_id=?3,due_date=?4,priority=?5,status=?6,estimate=?7,completed_at_ms=?8 WHERE id=?9",params![title,description,project,due,p,task_status,estimate,completed_at,id])?;
     set_tags(&tx, id, &tags)?;
     let task = get_task(&tx, id)?;
     tx.commit()?;
     Ok(task)
 }
 pub fn set_task_status(path: &Path, id: i64, value: &str) -> Result<Task> {
-    status(value)?;
-    let mut db = storage::open_writable(path)?;
-    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    get_task(&tx, id)?;
-    tx.execute("UPDATE tasks SET status=?1 WHERE id=?2", params![value, id])?;
-    let task = get_task(&tx, id)?;
-    tx.commit()?;
-    Ok(task)
+    update_task(
+        path,
+        id,
+        TaskUpdate {
+            status: Some(value.into()),
+            ..Default::default()
+        },
+    )
 }
 pub fn delete_task(path: &Path, id: i64, yes: bool) -> Result<()> {
     if !yes {
