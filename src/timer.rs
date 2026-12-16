@@ -23,6 +23,9 @@ pub enum Outcome {
     Completed,
     Canceled,
     Skipped,
+    /// A focus ended before its time ran out. Its elapsed time counts as work
+    /// but it is not a completed pomodoro.
+    FinishedEarly,
 }
 
 /// Validated interval lengths and long-break cadence.
@@ -122,8 +125,8 @@ pub struct Finished {
     pub duration: Duration,
 }
 
-/// A successful transition. `finished` is `Some` for complete, cancel and
-/// skip, which end an interval. Commit it together with `state`.
+/// A successful transition. `finished` is `Some` for complete, cancel, skip,
+/// finish and a non-trivial switch, which end an interval. Commit it together with `state`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Transition {
     pub state: State,
@@ -164,6 +167,10 @@ pub enum TransitionError {
     TooEarly { remaining: Duration },
     /// Pause after the remaining time has elapsed; complete instead.
     AlreadyElapsed,
+    /// Finish early or switch a break.
+    NotFocus,
+    /// Finish early before any time has elapsed; cancel instead.
+    NothingElapsed,
 }
 
 impl fmt::Display for TransitionError {
@@ -178,6 +185,10 @@ impl fmt::Display for TransitionError {
                 write!(f, "the interval has {remaining:?} remaining")
             }
             Self::AlreadyElapsed => f.write_str("the interval has already elapsed"),
+            Self::NotFocus => f.write_str("only a focus can be finished early or switched"),
+            Self::NothingElapsed => {
+                f.write_str("no time has elapsed in this focus; use `timer cancel` to discard it")
+            }
         }
     }
 }
@@ -334,6 +345,86 @@ impl State {
         })
     }
 
+    /// Ends a running or paused focus early after `elapsed` in the current
+    /// segment. The next phase is always a short break, because the focus does
+    /// not count toward the long-break cadence.
+    pub fn finish_early(&self, elapsed: Duration) -> Result<Transition, TransitionError> {
+        let focus = self.worked_focus(elapsed)?;
+        Ok(Transition {
+            state: Self::Waiting {
+                phase: Phase::ShortBreak,
+            },
+            finished: Some(focus.finished()),
+        })
+    }
+
+    /// Splits a running or paused focus after `elapsed` in the current
+    /// segment: the worked part finishes early and the remaining time continues
+    /// as a new focus with the same status and cadence.
+    pub fn split_focus(&self, elapsed: Duration) -> Result<Transition, TransitionError> {
+        let focus = self.worked_focus(elapsed)?;
+        let remaining = focus
+            .remaining
+            .checked_sub(elapsed)
+            .filter(|left| !left.is_zero())
+            .ok_or(TransitionError::AlreadyElapsed)?;
+        let (phase, long_break_every) = (Phase::Focus, focus.long_break_every);
+        let state = if focus.running {
+            Self::Running {
+                phase,
+                duration: remaining,
+                remaining,
+                long_break_every,
+            }
+        } else {
+            Self::Paused {
+                phase,
+                duration: remaining,
+                remaining,
+                long_break_every,
+            }
+        };
+        Ok(Transition {
+            state,
+            finished: Some(focus.finished()),
+        })
+    }
+
+    /// The running or paused focus that has worked more than zero time.
+    fn worked_focus(&self, elapsed: Duration) -> Result<Active, TransitionError> {
+        let (running, phase, duration, remaining, long_break_every) = match *self {
+            Self::Running {
+                phase,
+                duration,
+                remaining,
+                long_break_every,
+            } => (true, phase, duration, remaining, long_break_every),
+            Self::Paused {
+                phase,
+                duration,
+                remaining,
+                long_break_every,
+            } => (false, phase, duration, remaining, long_break_every),
+            Self::Idle | Self::Waiting { .. } => return Err(TransitionError::NotActive),
+        };
+        if phase != Phase::Focus {
+            return Err(TransitionError::NotFocus);
+        }
+        if duration
+            .saturating_sub(remaining)
+            .saturating_add(elapsed)
+            .is_zero()
+        {
+            return Err(TransitionError::NothingElapsed);
+        }
+        Ok(Active {
+            running,
+            duration,
+            remaining,
+            long_break_every,
+        })
+    }
+
     fn active(&self) -> Result<(Phase, Duration), TransitionError> {
         match *self {
             Self::Running {
@@ -343,6 +434,25 @@ impl State {
                 phase, duration, ..
             } => Ok((phase, duration)),
             Self::Idle | Self::Waiting { .. } => Err(TransitionError::NotActive),
+        }
+    }
+}
+
+/// A focus interval in progress, used by the early-finish transitions.
+#[derive(Clone, Copy)]
+struct Active {
+    running: bool,
+    duration: Duration,
+    remaining: Duration,
+    long_break_every: NonZeroU32,
+}
+
+impl Active {
+    fn finished(self) -> Finished {
+        Finished {
+            phase: Phase::Focus,
+            outcome: Outcome::FinishedEarly,
+            duration: self.duration,
         }
     }
 }

@@ -40,7 +40,7 @@ one transaction. Older binaries reject a newer schema.
 
 The timer domain is a pure state machine. It owns phases `focus`,
 `short_break` and `long_break`, states `idle`, `running`, `paused` and
-`waiting`, and results `completed`, `canceled` and `skipped`. The session
+`waiting`, and results `completed`, `canceled`, `skipped` and `finished_early`. The session
 module owns task eligibility, the time source, persistence and the notification queue. Use
 `Duration` for lengths and caller-supplied elapsed time for transitions.
 
@@ -56,6 +56,23 @@ completed foci plus this completion. Otherwise it proposes a short break.
 The session module starts the pending phase explicitly or automatically after
 recording completion. A durable checkpoint lets the worker restore a paused
 interval when a boot has ended.
+
+A running or paused focus with elapsed time can finish early. The result
+`finished_early` keeps the elapsed time as worked focus on the interval's task
+but is not a completed focus, so counts, the long-break cadence and estimate
+progress read only `completed`. Finishing early proposes a short break and
+queues no notification. Zero elapsed time is rejected in favor of cancel, and a
+break, idle or waiting state is rejected.
+
+Switching moves the rest of a running or paused focus to another task. With
+nothing elapsed it only replaces the task, like assign. Otherwise one
+transaction closes the interval as `finished_early` for its current task and
+continues the remaining time as a new focus for the target task with the same
+status, cadence and clock, zero accumulated time and fresh segments. When the
+continuation runs out it completes normally for the target task. Assign keeps
+replacing the task of the whole interval. Statistics add `finished_early` time
+to focus time and report the outcome additively. Schema version 6 adds an index
+for worked focus time, and older binaries reject it.
 
 Use defaults of 25, 5 and 15 minutes with a long break every four completed foci.
 Reject zero durations and zero cadence. Invalid transitions leave the prior

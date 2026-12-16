@@ -159,7 +159,7 @@ fn version_three_read_only_metrics_and_export_do_not_migrate() {
     backup::import(&root.path().join("imported"), &root.path().join("v3.json")).unwrap();
     assert_eq!(storage::schema_version(&profile).unwrap(), 3);
     storage::open_writable(&profile).unwrap();
-    assert_eq!(storage::schema_version(&profile).unwrap(), 5);
+    assert_eq!(storage::schema_version(&profile).unwrap(), 6);
 }
 
 #[test]
@@ -282,4 +282,53 @@ fn backup_preserves_estimate_and_completion_timestamp() {
     let restored = catalog::show_task(&dest, task.id).unwrap();
     assert_eq!(restored.estimate, Some(17));
     assert_eq!(restored.completed_at_ms, task.completed_at_ms);
+}
+
+#[test]
+fn backup_round_trips_finished_early_sessions_and_rejects_unknown_outcomes() {
+    let root = tempfile::tempdir().unwrap();
+    let source = root.path().join("source");
+    let dest = root.path().join("dest");
+    let file = root.path().join("backup.json");
+    let clock = |minutes: i64| session::Clock {
+        wall_ms: 1_781_524_800_000 + minutes * 60_000,
+        boot_ms: 1_000 + minutes * 60_000,
+        monotonic_ms: 1_000 + minutes * 60_000,
+        boot_id: "boot".into(),
+    };
+    let add = |title: &str| {
+        catalog::add_task(
+            &source,
+            catalog::TaskInput {
+                title: title.into(),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .id
+    };
+    let (first, second) = (add("first"), add("second"));
+    session::command(&source, "start", Some(first), &clock(0)).unwrap();
+    session::switch(&source, second, &clock(8)).unwrap();
+    session::command(&source, "finish", None, &clock(10)).unwrap();
+
+    let history = |profile: &Path| session::history(profile, &Default::default(), None).unwrap();
+    let before = history(&source);
+    assert_eq!(before.len(), 2);
+    assert!(before.iter().all(|row| row["outcome"] == "finished_early"));
+    backup::export(&source, &file, false).unwrap();
+    backup::import(&dest, &file).unwrap();
+    assert_eq!(history(&dest), before);
+    assert_eq!(
+        catalog::show_task(&dest, second)
+            .unwrap()
+            .completed_focus_count,
+        0
+    );
+
+    let mut data: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    data["sessions"][0]["outcome"] = "bogus".into();
+    let invalid = root.path().join("invalid.json");
+    std::fs::write(&invalid, data.to_string()).unwrap();
+    assert!(backup::import(&root.path().join("rejected"), &invalid).is_err());
 }
