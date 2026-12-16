@@ -4,6 +4,8 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.100.1"
 description = "An agent-first Pomodoro timer for Linux"
+license = "MIT"
+repository = "https://github.com/crisak/shell-modoro"
 
 [dependencies]
 chrono = "0.4"

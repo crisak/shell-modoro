@@ -1,100 +1,138 @@
 # Shell Modoro
 
-An agent-first Pomodoro timer for Linux with a keyboard-driven TUI and a
-structured CLI, built in Rust. Tasks, timer history and preferences are stored
-locally in SQLite. The background worker keeps time and delivers completion
-alerts after the interface closes.
+A Pomodoro timer for Linux with a keyboard-driven terminal interface and a CLI
+for scripts and AI agents. Organize tasks into projects and tags, run focus and
+break intervals in the background, and review your history and statistics. Your
+profile is stored locally in SQLite.
+
+![Shell Modoro terminal interface showing an active focus interval, tasks, and today's statistics](docs/images/shell-modoro-tui.png)
 
 ## Install
 
-Install [rustup](https://rustup.rs/) and a C toolchain, then run from the
-repository root.
+You need Linux, Git, [Rust installed through rustup](https://rustup.rs/), and a
+C compiler and linker. On Debian or Ubuntu, the `build-essential` package
+provides the C tools. The repository pins the Rust toolchain and builds SQLite
+with the application.
 
 ```sh
+git clone https://github.com/crisak/shell-modoro.git
+cd shell-modoro
 cargo install --locked --path .
-shell-modoro --help
-shell-modoro doctor
+shell-modoro --version
 ```
 
-The profile uses `$XDG_DATA_HOME/shell-modoro` or
-`~/.local/share/shell-modoro`. Pass `--data-dir <path>` to use another
-profile. Build and test instructions are in [CONTRIBUTING.md](CONTRIBUTING.md).
+If the command is missing after installation, add Cargo's binary directory
+(`$HOME/.cargo/bin` by default) to your `PATH`. To upgrade, run
+`git pull --ff-only` in the checkout, then repeat the install command.
 
-## Focus workflow
+## Start a focus session
 
-Run `shell-modoro tui` in a terminal or control a session through the CLI.
-Query the current state before starting a timer. `skip` records a skipped
-interval and advances to the next phase. `cancel` ends the current interval
-and returns to idle. Completed focus counts come from completed intervals.
+Run `shell-modoro` in an interactive terminal to open the TUI. Press `a` to
+add a task, enter its title, then press `Ctrl+S` to save. Select the task and
+press `s` to start a focus interval. The worker keeps the timer running when
+you quit the TUI.
+
+| Key | Action |
+| --- | --- |
+| Arrow keys or `j` / `k` | Move through a list |
+| `Tab` / `Shift+Tab` | Switch between Tasks, Projects, Tags, Stats, and Settings |
+| `Enter` | Open the selected item |
+| `s` / `n` | Start focus on the selected task / start the next interval |
+| `p` / `r` | Pause / resume on the Tasks tab |
+| `S` / `c` | Skip / cancel on the Tasks tab |
+| `?` / `q` | Show help / quit |
+
+You can also run a focus session entirely from the command line.
 
 ```sh
 shell-modoro task add "Review pull requests"
 shell-modoro task list
+# Replace 1 with the ID printed by task add.
 shell-modoro timer start --task-id 1
 shell-modoro timer status
-shell-modoro timer pause
-shell-modoro timer resume
 shell-modoro stats day
 ```
 
-The task ID above is an example. Use the ID returned by `task add` or
-`task list`. Run `shell-modoro config show` to view preferences. Focus lasts
-25 minutes by default, short breaks last 5 minutes, and every fourth completed
-focus earns a 15-minute break. With manual advance, start the next phase
-explicitly. A completion is attributed to its local end date. Focus time is
-split across the local periods it spans.
+Omit `--task-id` to start focus without a task. By default, focus lasts 25
+minutes, a short break lasts 5 minutes, and every fourth completed focus earns
+a 15-minute break. Start the pending interval with `shell-modoro timer start`,
+or enable automatic advance. A skipped interval queues the next phase. A
+canceled interval returns the timer to idle. Only completed focus intervals
+count toward the long break.
 
-The default interruption policy counts time during suspend and power-off.
-The worker processes any completed interval when it next runs. The pause
-policy excludes suspension and recovers the last durable remaining time as
-paused after a reboot. A sudden power loss can lose part of the final
-checkpoint interval.
-
-## Agents and backups
-
-`--json` returns a versioned envelope on stdout with `data` and `error`.
-Check the exit status and read `error.code` on a failed operation. Pass the
-same `--data-dir` to all commands for the selected profile.
+## Settings and desktop integration
 
 ```sh
-shell-modoro task add "Draft release notes" --json
-shell-modoro task list --status pending --json
-shell-modoro timer status --json
-shell-modoro data export shell-modoro.json
-shell-modoro --data-dir ./recovered data import shell-modoro.json --replace
+shell-modoro config show
+shell-modoro config set focus_minutes 30
+shell-modoro config set auto_advance true
 ```
 
-Import replaces the selected profile after writing a recovery backup. Pause
-or cancel a running timer first. Active timers imported from a backup are
-paused. Use `--overwrite` to overwrite an existing export.
+The default interruption policy counts time while the computer is suspended
+or off. The worker records an expired interval and delivers its alert when it
+next runs. Set `interruption` to `pause` to exclude suspend time and recover
+the last saved remaining time as paused after a reboot.
 
-For agents that support skills, copy the complete
-[`skills/shell-modoro`](skills/shell-modoro) directory to the agent's skill
-directory. For example, Codex can load it from `~/.agents/skills/` and Claude
-Code can load it from `~/.claude/skills/`.
+- **Alerts and sound.** The worker uses the Omarchy notification sender or
+  `notify-send`, and an available local audio player such as `pw-play` or
+  `paplay`. Disable either with `config set notification false` or
+  `config set sound false`.
+- **Start on login.** For the default profile, run
+  `shell-modoro integration install systemd`, then
+  `shell-modoro config set autostart true`. Use `daemon status` to check the
+  worker, or `daemon stop` to stop it while preserving the current interval.
+- **Omarchy.** Run `shell-modoro integration install omarchy`, then enable
+  `shellmodoro.timer` in the Omarchy plugin controls. The TUI follows the
+  active Omarchy palette by default.
+- **Waybar.** Run `shell-modoro integration install waybar`, then follow the
+  comments in the installed `config.jsonc` and `style.css` to add the module
+  to your bar.
 
-## Linux desktop
+Run `shell-modoro doctor` to see your profile path, worker status and available
+desktop tools. Run `shell-modoro integration status` for the installation
+status of each desktop integration.
 
-The worker can run detached or as a systemd user service. The default profile
-can install the unit with `shell-modoro integration install systemd` and
-enable start-on-login with `shell-modoro config set autostart true`. Use
-`shell-modoro daemon status` to check the current worker and
-`shell-modoro daemon stop` to stop alerts until a worker starts again.
+## Profiles and backups
 
-Install the Omarchy widget with `shell-modoro integration install omarchy`,
-then enable `shellmodoro.timer` through the Omarchy plugin controls. For a
-Waybar session, use `shell-modoro integration install waybar` and follow the
-comments in the generated `config.jsonc` and `style.css`. These commands
-install assets in user directories. `shell-modoro integration status` reports
-what the application detected and installed. Set `bar` to `false` to hide the
-indicator without removing its files.
+The default profile is `$XDG_DATA_HOME/shell-modoro`, or
+`~/.local/share/shell-modoro` when `XDG_DATA_HOME` is unset. Pass
+`--data-dir <path>` to work with a different profile.
 
-Desktop alerts use the Omarchy sender or `notify-send`. Sound uses a supported
-local audio player. Delivery is retried a bounded number of times
-after failures. A process crash between delivery and confirmation can
-repeat an external alert. History records the interval once.
+```sh
+shell-modoro data export shell-modoro.json
+shell-modoro --data-dir ./restored-profile data import shell-modoro.json --replace
+```
 
-The application's timer and backup tests use disposable profiles.
+Import replaces the selected profile and writes a recovery backup first.
+Pause or cancel a running timer in the destination profile before importing.
+A timer saved while running is restored as paused. Pass `--overwrite` when
+you want an export to replace an existing file.
 
-Device sync, phone notifications, a desktop GUI and official macOS or
-Windows support are future work.
+## Scripts and AI agents
+
+```sh
+shell-modoro task list --status pending --json
+shell-modoro timer status --json
+shell-modoro stats week --json
+```
+
+JSON responses include a schema `version`, `data`, and `error`. Check the
+process exit status and read `error.code` to handle a failure. Use the IDs
+returned by commands that create a task, project, or tag.
+
+Copy the [Shell Modoro skill](skills/shell-modoro/) to an agent's skills
+directory to teach it this workflow. Codex can load it from
+`~/.agents/skills/` and Claude Code from `~/.claude/skills/`.
+
+## Compatibility and contributing
+
+Shell Modoro targets Linux. The terminal workflow and Omarchy widget have been
+tested on Linux. The Waybar assets were tested with command output fixtures.
+Cross-device sync, phone alerts, and support for macOS and Windows are future work.
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) for development setup, checks, and commit
+conventions.
+
+## License
+
+Shell Modoro is available under the [MIT License](LICENSE).

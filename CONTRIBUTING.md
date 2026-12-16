@@ -1,5 +1,16 @@
 # Contributing to Shell Modoro
 
+## Make a change
+
+Fork [Shell Modoro on GitHub](https://github.com/crisak/shell-modoro), clone
+your fork, and create a branch from `main`. Keep each pull request focused on
+one change. Describe what changed and include the checks you ran. For TUI or
+desktop changes, include screenshots when they help illustrate the behavior.
+For bug reports, include your Linux distribution, the output of
+`shell-modoro --version`, and steps to reproduce with a disposable profile.
+
+## Development setup
+
 Install Rust through [rustup](https://rustup.rs/) and a C toolchain on Linux.
 The repository pins Rust and requests rustfmt and Clippy in
 [`rust-toolchain.toml`](rust-toolchain.toml). On a host that uses mise, prefix
