@@ -1,0 +1,3 @@
+CREATE TABLE tags (id INTEGER PRIMARY KEY AUTOINCREMENT CHECK(id > 0), name TEXT NOT NULL UNIQUE COLLATE BINARY);
+CREATE TABLE tasks (id INTEGER PRIMARY KEY AUTOINCREMENT CHECK(id > 0), title TEXT NOT NULL, description TEXT NOT NULL DEFAULT '', project_id INTEGER REFERENCES projects(id) ON DELETE SET NULL, due_date TEXT, status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending','completed')), priority TEXT NOT NULL DEFAULT 'normal' CHECK(priority IN ('low','normal','high')));
+CREATE TABLE task_tags (task_id INTEGER NOT NULL REFERENCES tasks(id) ON DELETE CASCADE, tag_id INTEGER NOT NULL REFERENCES tags(id) ON DELETE CASCADE, PRIMARY KEY(task_id, tag_id));

@@ -1,0 +1,376 @@
+//! Shared catalog use cases. All mutations commit atomically.
+use crate::storage::{self, StorageError};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use serde::{Deserialize, Serialize};
+use std::{fmt, path::Path};
+
+#[derive(Debug)]
+pub enum Error {
+    Storage(StorageError),
+    Sql(rusqlite::Error),
+    Invalid(String),
+    NotFound(&'static str),
+    ActiveFocus,
+    Confirmation,
+}
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Storage(e) => e.fmt(f),
+            Self::Sql(e) => e.fmt(f),
+            Self::Invalid(s) => write!(f, "{s}"),
+            Self::NotFound(s) => write!(f, "{s} not found"),
+            Self::ActiveFocus => write!(f, "task has an active focus interval"),
+            Self::Confirmation => write!(f, "deletion requires --yes"),
+        }
+    }
+}
+impl std::error::Error for Error {}
+impl From<StorageError> for Error {
+    fn from(e: StorageError) -> Self {
+        Self::Storage(e)
+    }
+}
+impl From<rusqlite::Error> for Error {
+    fn from(e: rusqlite::Error) -> Self {
+        Self::Sql(e)
+    }
+}
+pub type Result<T> = std::result::Result<T, Error>;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Named {
+    pub id: i64,
+    pub name: String,
+}
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Task {
+    pub id: i64,
+    pub title: String,
+    pub description: String,
+    pub project_id: Option<i64>,
+    pub tags: Vec<Named>,
+    pub due_date: Option<String>,
+    pub status: String,
+    pub priority: String,
+}
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct TaskInput {
+    pub title: String,
+    pub description: String,
+    pub project_id: Option<i64>,
+    pub tag_ids: Vec<i64>,
+    pub due_date: Option<String>,
+    pub priority: Option<String>,
+}
+/// Fields set to None remain unchanged; nested options allow clearing nullable fields.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct TaskUpdate {
+    pub title: Option<String>,
+    pub description: Option<String>,
+    pub project_id: Option<Option<i64>>,
+    pub tag_ids: Option<Vec<i64>>,
+    pub due_date: Option<Option<String>>,
+    pub priority: Option<String>,
+}
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct TaskFilter {
+    pub text: Option<String>,
+    pub status: Option<String>,
+    pub project_id: Option<i64>,
+    pub tag_id: Option<i64>,
+    pub priority: Option<String>,
+    pub due_date: Option<String>,
+}
+#[derive(Debug, Clone, Copy)]
+pub enum Kind {
+    Project,
+    Tag,
+}
+impl Kind {
+    fn table(self) -> &'static str {
+        match self {
+            Self::Project => "projects",
+            Self::Tag => "tags",
+        }
+    }
+    fn label(self) -> &'static str {
+        match self {
+            Self::Project => "project",
+            Self::Tag => "tag",
+        }
+    }
+}
+fn name(value: &str) -> Result<String> {
+    let s = value.trim();
+    if s.is_empty() || value.chars().any(char::is_control) {
+        return Err(Error::Invalid(
+            "name must be nonempty and contain no control characters".into(),
+        ));
+    }
+    Ok(s.into())
+}
+fn date(s: &str) -> Result<()> {
+    let b = s.as_bytes();
+    if b.len() != 10
+        || b[4] != b'-'
+        || b[7] != b'-'
+        || b.iter()
+            .enumerate()
+            .any(|(i, c)| i != 4 && i != 7 && !c.is_ascii_digit())
+    {
+        return Err(Error::Invalid("date must be YYYY-MM-DD".into()));
+    }
+    let y: u32 = s[0..4].parse().unwrap();
+    let m: u32 = s[5..7].parse().unwrap();
+    let d: u32 = s[8..10].parse().unwrap();
+    let leap = y.is_multiple_of(4) && (!y.is_multiple_of(100) || y.is_multiple_of(400));
+    let max = match m {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if leap => 29,
+        2 => 28,
+        _ => 0,
+    };
+    if y == 0 || d == 0 || d > max {
+        return Err(Error::Invalid("invalid calendar date".into()));
+    }
+    Ok(())
+}
+fn priority(s: &str) -> Result<()> {
+    if !["low", "normal", "high"].contains(&s) {
+        return Err(Error::Invalid(
+            "priority must be low, normal, or high".into(),
+        ));
+    }
+    Ok(())
+}
+fn status(s: &str) -> Result<()> {
+    if !["pending", "completed"].contains(&s) {
+        return Err(Error::Invalid("status must be pending or completed".into()));
+    }
+    Ok(())
+}
+fn read(path: &Path) -> Result<Option<Connection>> {
+    if !storage::database_path(path).exists() {
+        return Ok(None);
+    }
+    Ok(Some(storage::open_read_only(path)?))
+}
+fn exists(db: &Connection, kind: Kind, id: i64) -> Result<()> {
+    let found: bool = db.query_row(
+        &format!("SELECT EXISTS(SELECT 1 FROM {} WHERE id=?1)", kind.table()),
+        [id],
+        |r| r.get(0),
+    )?;
+    if !found {
+        return Err(Error::NotFound(kind.label()));
+    }
+    Ok(())
+}
+pub fn list_named(path: &Path, kind: Kind) -> Result<Vec<Named>> {
+    let Some(db) = read(path)? else {
+        return Ok(vec![]);
+    };
+    let mut q = db.prepare(&format!(
+        "SELECT id,name FROM {} ORDER BY name COLLATE BINARY,id",
+        kind.table()
+    ))?;
+    let rows = q.query_map([], |r| {
+        Ok(Named {
+            id: r.get(0)?,
+            name: r.get(1)?,
+        })
+    })?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+pub fn show_named(path: &Path, kind: Kind, id: i64) -> Result<Named> {
+    list_named(path, kind)?
+        .into_iter()
+        .find(|n| n.id == id)
+        .ok_or(Error::NotFound(kind.label()))
+}
+pub fn add_named(path: &Path, kind: Kind, value: &str) -> Result<Named> {
+    let value = name(value)?;
+    let mut db = storage::open_writable(path)?;
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    tx.execute(
+        &format!("INSERT INTO {}(name) VALUES (?1)", kind.table()),
+        [&value],
+    )?;
+    let id = tx.last_insert_rowid();
+    tx.commit()?;
+    Ok(Named { id, name: value })
+}
+pub fn update_named(path: &Path, kind: Kind, id: i64, value: &str) -> Result<Named> {
+    let value = name(value)?;
+    let mut db = storage::open_writable(path)?;
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    exists(&tx, kind, id)?;
+    tx.execute(
+        &format!("UPDATE {} SET name=?1 WHERE id=?2", kind.table()),
+        params![value, id],
+    )?;
+    tx.commit()?;
+    Ok(Named { id, name: value })
+}
+pub fn delete_named(path: &Path, kind: Kind, id: i64, yes: bool) -> Result<()> {
+    if !yes {
+        return Err(Error::Confirmation);
+    }
+    let mut db = storage::open_writable(path)?;
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    exists(&tx, kind, id)?;
+    tx.execute(&format!("DELETE FROM {} WHERE id=?1", kind.table()), [id])?;
+    tx.commit()?;
+    Ok(())
+}
+fn get_task(db: &Connection, id: i64) -> Result<Task> {
+    let mut t=db.query_row("SELECT id,title,description,project_id,due_date,status,priority FROM tasks WHERE id=?1",[id],|r|Ok(Task{id:r.get(0)?,title:r.get(1)?,description:r.get(2)?,project_id:r.get(3)?,due_date:r.get(4)?,status:r.get(5)?,priority:r.get(6)?,tags:vec![]})).optional()?.ok_or(Error::NotFound("task"))?;
+    let mut q=db.prepare("SELECT tags.id,tags.name FROM tags JOIN task_tags ON tags.id=task_tags.tag_id WHERE task_tags.task_id=?1 ORDER BY tags.name COLLATE BINARY,tags.id")?;
+    t.tags = q
+        .query_map([id], |r| {
+            Ok(Named {
+                id: r.get(0)?,
+                name: r.get(1)?,
+            })
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(t)
+}
+pub fn show_task(path: &Path, id: i64) -> Result<Task> {
+    let db = read(path)?.ok_or(Error::NotFound("task"))?;
+    get_task(&db, id)
+}
+pub fn list_tasks(path: &Path, filter: &TaskFilter) -> Result<Vec<Task>> {
+    if let Some(s) = &filter.status {
+        status(s)?
+    }
+    if let Some(s) = &filter.priority {
+        priority(s)?
+    }
+    if let Some(s) = &filter.due_date {
+        date(s)?
+    }
+    let Some(db) = read(path)? else {
+        return Ok(vec![]);
+    };
+    let mut q=db.prepare("SELECT id FROM tasks WHERE (?1 IS NULL OR instr(lower(title),lower(?1))>0 OR instr(lower(description),lower(?1))>0) AND (?2 IS NULL OR status=?2) AND (?3 IS NULL OR project_id=?3) AND (?4 IS NULL OR EXISTS (SELECT 1 FROM task_tags WHERE task_id=tasks.id AND tag_id=?4)) AND (?5 IS NULL OR priority=?5) AND (?6 IS NULL OR due_date=?6) ORDER BY id")?;
+    let ids = q
+        .query_map(
+            params![
+                filter.text,
+                filter.status,
+                filter.project_id,
+                filter.tag_id,
+                filter.priority,
+                filter.due_date
+            ],
+            |r| r.get(0),
+        )?
+        .collect::<rusqlite::Result<Vec<i64>>>()?;
+    ids.into_iter().map(|id| get_task(&db, id)).collect()
+}
+fn validate_refs(db: &Connection, project: Option<i64>, tags: &[i64]) -> Result<()> {
+    if let Some(id) = project {
+        exists(db, Kind::Project, id)?
+    }
+    for id in tags {
+        exists(db, Kind::Tag, *id)?
+    }
+    Ok(())
+}
+fn set_tags(db: &Connection, id: i64, tags: &[i64]) -> Result<()> {
+    db.execute("DELETE FROM task_tags WHERE task_id=?1", [id])?;
+    for tag in tags {
+        db.execute(
+            "INSERT OR IGNORE INTO task_tags(task_id,tag_id) VALUES (?1,?2)",
+            params![id, tag],
+        )?;
+    }
+    Ok(())
+}
+pub fn add_task(path: &Path, input: TaskInput) -> Result<Task> {
+    let title = name(&input.title)?;
+    let p = input.priority.as_deref().unwrap_or("normal");
+    priority(p)?;
+    if let Some(d) = &input.due_date {
+        date(d)?
+    }
+    let mut db = storage::open_writable(path)?;
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    validate_refs(&tx, input.project_id, &input.tag_ids)?;
+    tx.execute(
+        "INSERT INTO tasks(title,description,project_id,due_date,priority) VALUES (?1,?2,?3,?4,?5)",
+        params![
+            title,
+            input.description,
+            input.project_id,
+            input.due_date,
+            p
+        ],
+    )?;
+    let id = tx.last_insert_rowid();
+    set_tags(&tx, id, &input.tag_ids)?;
+    let task = get_task(&tx, id)?;
+    tx.commit()?;
+    Ok(task)
+}
+pub fn update_task(path: &Path, id: i64, update: TaskUpdate) -> Result<Task> {
+    let mut db = storage::open_writable(path)?;
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let old = get_task(&tx, id)?;
+    let title = match update.title {
+        Some(s) => name(&s)?,
+        None => old.title,
+    };
+    let description = update.description.unwrap_or(old.description);
+    let project = update.project_id.unwrap_or(old.project_id);
+    let tags = update
+        .tag_ids
+        .unwrap_or_else(|| old.tags.iter().map(|t| t.id).collect());
+    let due = update.due_date.unwrap_or(old.due_date);
+    let p = update.priority.unwrap_or(old.priority);
+    priority(&p)?;
+    if let Some(d) = &due {
+        date(d)?
+    }
+    validate_refs(&tx, project, &tags)?;
+    tx.execute("UPDATE tasks SET title=?1,description=?2,project_id=?3,due_date=?4,priority=?5 WHERE id=?6",params![title,description,project,due,p,id])?;
+    set_tags(&tx, id, &tags)?;
+    let task = get_task(&tx, id)?;
+    tx.commit()?;
+    Ok(task)
+}
+pub fn set_task_status(path: &Path, id: i64, value: &str) -> Result<Task> {
+    status(value)?;
+    let mut db = storage::open_writable(path)?;
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    get_task(&tx, id)?;
+    tx.execute("UPDATE tasks SET status=?1 WHERE id=?2", params![value, id])?;
+    let task = get_task(&tx, id)?;
+    tx.commit()?;
+    Ok(task)
+}
+pub fn delete_task(path: &Path, id: i64, yes: bool) -> Result<()> {
+    if !yes {
+        return Err(Error::Confirmation);
+    }
+    let mut db = storage::open_writable(path)?;
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    get_task(&tx, id)?;
+    let has_table: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='timer_state')",
+        [],
+        |r| r.get(0),
+    )?;
+    if has_table {
+        let active:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM timer_state WHERE task_id=?1 AND status IN ('running','paused'))",[id],|r|r.get(0))?;
+        if active {
+            return Err(Error::ActiveFocus);
+        }
+    }
+    tx.execute("DELETE FROM tasks WHERE id=?1", [id])?;
+    tx.commit()?;
+    Ok(())
+}

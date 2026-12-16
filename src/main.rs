@@ -3,8 +3,9 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand, error::ErrorKind};
-use serde_json::json;
-use shell_modoro::{profile, storage};
+use shell_modoro::profile;
+
+mod cli;
 
 #[derive(Parser)]
 #[command(version, about, arg_required_else_help = true)]
@@ -25,6 +26,12 @@ struct Cli {
 enum Command {
     /// Show application and profile diagnostics.
     Doctor,
+    /// Create and manage tasks.
+    Task(cli::catalog::TaskArgs),
+    /// Create and manage projects.
+    Project(cli::catalog::ProjectArgs),
+    /// Create and manage task tags.
+    Tag(cli::catalog::TagArgs),
 }
 
 fn main() -> ExitCode {
@@ -43,66 +50,26 @@ fn main() -> ExitCode {
                     ErrorKind::DisplayHelp | ErrorKind::DisplayVersion
                 )
             {
-                return report_error(true, "invalid_arguments", &error.to_string(), 2);
+                return cli::print(true, Err(cli::CliError::arguments(error.to_string())));
             }
             error.exit();
         }
     };
 
-    match cli.command {
-        Command::Doctor => doctor(&cli),
-    }
-}
-
-fn doctor(cli: &Cli) -> ExitCode {
     let path = match profile::data_dir(cli.data_dir.as_deref()) {
         Ok(path) => path,
-        Err(message) => return report_error(cli.json, "invalid_data_dir", message, 1),
-    };
-    let database = storage::database_path(&path);
-    let version = env!("CARGO_PKG_VERSION");
-    if cli.json {
-        let Some(path) = path.to_str() else {
-            return report_error(
-                true,
-                "invalid_data_dir",
-                "Use a UTF-8 path for JSON output.",
-                1,
+        Err(message) => {
+            return cli::print(
+                cli.json,
+                Err(cli::CliError::new("invalid_data_dir", message)),
             );
-        };
-        println!(
-            "{}",
-            json!({
-                "version": 1,
-                "data": {
-                    "application_version": version,
-                    "sqlite_version": storage::sqlite_version(),
-                    "data_dir": path,
-                    "database_path": database,
-                },
-                "error": null,
-            })
-        );
-    } else {
-        println!("Shell Modoro {version}\nData directory: {}", path.display());
-        println!("Database: {}", database.display());
-        println!("SQLite: {}", storage::sqlite_version());
-    }
-    ExitCode::SUCCESS
-}
-
-fn report_error(as_json: bool, code: &str, message: &str, status: u8) -> ExitCode {
-    if as_json {
-        println!(
-            "{}",
-            json!({
-                "version": 1,
-                "data": null,
-                "error": { "code": code, "message": message },
-            })
-        );
-    } else {
-        eprintln!("{message}");
-    }
-    ExitCode::from(status)
+        }
+    };
+    let result = match cli.command {
+        Command::Doctor => cli::doctor(&path),
+        Command::Task(args) => cli::catalog::task(&path, args),
+        Command::Project(args) => cli::catalog::project(&path, args),
+        Command::Tag(args) => cli::catalog::tag(&path, args),
+    };
+    cli::print(cli.json, result)
 }

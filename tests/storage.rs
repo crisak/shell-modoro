@@ -56,7 +56,7 @@ fn fresh_and_repeated_opens_set_up_the_profile() {
     assert_eq!(
         db.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
             .unwrap(),
-        1
+        storage::SCHEMA_VERSION
     );
     assert_eq!(
         db.pragma_query_value(None, "foreign_keys", |row| row.get::<_, i64>(0))
@@ -130,16 +130,19 @@ fn future_versions_are_rejected_without_modification() {
     let temp = tempdir().unwrap();
     let path = storage::database_path(temp.path());
     let db = Connection::open(&path).unwrap();
-    db.execute_batch("CREATE TABLE future (value TEXT); INSERT INTO future VALUES ('kept'); PRAGMA user_version = 2;").unwrap();
+    db.execute_batch("CREATE TABLE future (value TEXT); INSERT INTO future VALUES ('kept');")
+        .unwrap();
+    let future = storage::SCHEMA_VERSION + 1;
+    db.pragma_update(None, "user_version", future).unwrap();
     drop(db);
     let before = fs::read(&path).unwrap();
     assert!(matches!(
         storage::open_read_only(temp.path()),
-        Err(StorageError::UnsupportedSchema(2))
+        Err(StorageError::UnsupportedSchema(version)) if version == future
     ));
     assert!(matches!(
         storage::open_writable(temp.path()),
-        Err(StorageError::UnsupportedSchema(2))
+        Err(StorageError::UnsupportedSchema(version)) if version == future
     ));
     assert_eq!(fs::read(&path).unwrap(), before);
 }
