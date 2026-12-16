@@ -297,6 +297,8 @@ impl Runtime for LiveRuntime {
             error: color(theme.red),
             warning: color(theme.yellow),
             alert: color(theme.red),
+            success: color(theme.green),
+            info: color(theme.blue),
         })
     }
 }

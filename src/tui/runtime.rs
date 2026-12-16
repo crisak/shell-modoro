@@ -163,6 +163,10 @@ pub struct Palette {
     pub warning: Color,
     /// End of the focus gauge and high priority.
     pub alert: Color,
+    /// Calm and positive states: breaks, tags, switches that are on.
+    pub success: Color,
+    /// Neutral emphasis: project names and totals.
+    pub info: Color,
 }
 
 impl Default for Palette {
@@ -175,6 +179,8 @@ impl Default for Palette {
             error: Color::Red,
             warning: Color::Yellow,
             alert: Color::Red,
+            success: Color::Green,
+            info: Color::Blue,
         }
     }
 }
