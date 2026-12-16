@@ -551,3 +551,105 @@ fn rejected_transitions_return_errors_and_leave_the_state_unchanged() {
     assert!(paused.resume().is_ok());
     assert!(waiting.start(Phase::ShortBreak, &settings).is_ok());
 }
+
+#[test]
+fn finish_early_ends_a_worked_focus_with_a_short_break() {
+    // 15 of 25 minutes worked in the current segment, on a cadence that would
+    // otherwise make the next break long.
+    let focus = State::Running {
+        phase: Phase::Focus,
+        duration: minutes(25),
+        remaining: minutes(25),
+        long_break_every: cadence(1),
+    };
+    let transition = focus.finish_early(minutes(15)).unwrap();
+    assert_eq!(
+        transition,
+        Transition {
+            state: State::Waiting {
+                phase: Phase::ShortBreak
+            },
+            finished: finished(Phase::Focus, Outcome::FinishedEarly, minutes(25)),
+        }
+    );
+
+    // Time worked before a pause counts as elapsed.
+    let paused = focus.pause(minutes(10)).unwrap().state;
+    assert!(paused.finish_early(Duration::ZERO).is_ok());
+}
+
+#[test]
+fn finish_early_rejects_nothing_elapsed_breaks_and_inactive_states() {
+    let focus = focus_running();
+    let settings = Settings::default();
+    let waiting = State::Waiting {
+        phase: Phase::Focus,
+    };
+    let rejected = [
+        (
+            focus.finish_early(Duration::ZERO),
+            TransitionError::NothingElapsed,
+        ),
+        (
+            running(Phase::ShortBreak, minutes(5), minutes(5)).finish_early(minutes(1)),
+            TransitionError::NotFocus,
+        ),
+        (
+            State::Idle.finish_early(minutes(1)),
+            TransitionError::NotActive,
+        ),
+        (waiting.finish_early(minutes(1)), TransitionError::NotActive),
+    ];
+    for (result, error) in rejected {
+        assert_eq!(result, Err(error));
+    }
+    assert!(
+        TransitionError::NothingElapsed
+            .to_string()
+            .contains("timer cancel")
+    );
+    assert_eq!(
+        focus,
+        State::Idle.start(Phase::Focus, &settings).unwrap().state
+    );
+}
+
+#[test]
+fn split_focus_continues_the_remaining_time_with_the_same_status() {
+    let focus = focus_running();
+    let split = focus.split_focus(minutes(8)).unwrap();
+    assert_eq!(split.state, running(Phase::Focus, minutes(17), minutes(17)));
+    assert_eq!(
+        split.finished,
+        finished(Phase::Focus, Outcome::FinishedEarly, minutes(25))
+    );
+
+    let paused = focus.pause(minutes(8)).unwrap().state;
+    let split = paused.split_focus(Duration::ZERO).unwrap();
+    assert_eq!(
+        split.state,
+        State::Paused {
+            phase: Phase::Focus,
+            duration: minutes(17),
+            remaining: minutes(17),
+            long_break_every: cadence(4),
+        }
+    );
+    assert_eq!(
+        split.finished,
+        finished(Phase::Focus, Outcome::FinishedEarly, minutes(25))
+    );
+
+    assert_eq!(
+        focus.split_focus(Duration::ZERO),
+        Err(TransitionError::NothingElapsed)
+    );
+    assert_eq!(
+        focus.split_focus(minutes(25)),
+        Err(TransitionError::AlreadyElapsed)
+    );
+    assert_eq!(
+        running(Phase::LongBreak, minutes(15), minutes(15)).split_focus(minutes(1)),
+        Err(TransitionError::NotFocus)
+    );
+}
